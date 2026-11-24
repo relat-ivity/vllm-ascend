@@ -419,6 +419,9 @@ def _run_all_mode_non_spec_recurrent(
             transpose_state=transpose_state,
         )
         chunk_meta = get_non_spec_chunked_prefill_meta(attn_metadata)
+        chunk_meta, direct_cache_write = prepare_fp32_cache_checkpoints(
+            chunk_meta, attn_metadata, ssm_state, transpose_state,
+        )
         if getattr(attn_metadata, "kvb_checkpoint_states", None) is not None:
             chunk_meta = copy(chunk_meta)
             chunk_meta.checkpoint_positions = attn_metadata.kvb_checkpoint_positions
@@ -445,7 +448,7 @@ def _run_all_mode_non_spec_recurrent(
             num_decodes,
             transpose_state=transpose_state,
         )
-        if chunk_history is not None:
+        if chunk_history is not None and not direct_cache_write:
             _scatter_intermediate_states(
                 ssm_state,
                 chunk_history.squeeze(0),
@@ -596,6 +599,7 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
     context.kvb_gdn_plan_log_owner = None
     context.kvb_gdn_cache_write_limits = {}
     context.kvb_end_prefix_positions_cache = {}
+    context.kvb_fp32_cache_checkpoint_slots = {}
     context.kvb_gdn_allow_reuse = enabled if allow_reuse is None else allow_reuse
     context.kvb_reuse_stats = {}
     context.kvb_reuse_block_size = None
@@ -646,6 +650,7 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
         context.kvb_gdn_plan_log_owner = None
         context.kvb_gdn_cache_write_limits = {}
         context.kvb_end_prefix_positions_cache = None
+        context.kvb_fp32_cache_checkpoint_slots = None
         context.kvb_reuse_stats = None
         context.kvb_reuse_request_ids = None
 
@@ -809,6 +814,30 @@ def _log_kvb_gdn_plan(
         0 if packed else len(computed), computed, reused, int(packed),
         1 if packed else len(computed), packed_blocker,
     )
+
+
+def prepare_fp32_cache_checkpoints(chunk_meta, metadata, state, transpose):
+    """Route only publishable block boundaries to the unrounded state pool."""
+    sources = getattr(metadata, "scatter_src_indices_tensor", None)
+    destinations = getattr(metadata, "scatter_dst_slots_tensor", None)
+    if state.dtype != torch.float32 or sources is None or not sources.numel():
+        return chunk_meta, False
+    if destinations is None or destinations.numel() != sources.numel():
+        raise ValueError("GDN cache checkpoint scatter plan mismatch")
+    context = get_forward_context()
+    cache = getattr(context, "kvb_fp32_cache_checkpoint_slots", None)
+    if cache is None:
+        cache = context.kvb_fp32_cache_checkpoint_slots = {}
+    count = chunk_meta.chunk_indices_chunk64.shape[0]
+    key = (sources.data_ptr(), destinations.data_ptr(), count, state.device)
+    if key not in cache:
+        slots = torch.full((count,), -1, dtype=torch.int32, device=state.device)
+        slots.scatter_(0, sources.long(), destinations.to(torch.int32))
+        cache[key] = slots
+    chunk_meta = copy(chunk_meta)
+    chunk_meta.cache_checkpoint_slots = cache[key]
+    chunk_meta.cache_checkpoint_states = state.transpose(-1, -2) if transpose else state
+    return chunk_meta, True
 
 
 def end_prefix_conv_snapshot(inputs, initial, end):

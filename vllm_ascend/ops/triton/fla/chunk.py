@@ -104,6 +104,8 @@ def chunk_gated_delta_rule_fwd(
         state_dtype=state_dtype,
         checkpoint_positions=getattr(prebuilt_meta, "checkpoint_positions", None),
         checkpoint_states=getattr(prebuilt_meta, "checkpoint_states", None),
+        cache_checkpoint_slots=getattr(prebuilt_meta, "cache_checkpoint_slots", None),
+        cache_checkpoint_states=getattr(prebuilt_meta, "cache_checkpoint_states", None),
     )
 
     if get_pcp_group().world_size > 1:

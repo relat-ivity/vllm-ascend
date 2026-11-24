@@ -25,6 +25,7 @@ _CONDITIONS = ("seq7168",)
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "STORE_CHECKPOINT": lambda args: args["checkpoint_states"] is not None,
+        "STORE_CACHE_CHECKPOINTS": lambda args: args["cache_checkpoint_states"] is not None,
     }
 )
 @triton.jit(do_not_specialize=["T", "H", "Hg", "K", "V"])
@@ -42,6 +43,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     h_update,
     checkpoint_positions,
     checkpoint_states,
+    cache_checkpoint_slots,
+    cache_checkpoint_states,
     T,
     H,
     Hg,
@@ -54,6 +57,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
+    STORE_CACHE_CHECKPOINTS: tl.constexpr,
+    CACHE_STRIDE_SLOT: tl.constexpr,
+    CACHE_STRIDE_HEAD: tl.constexpr,
+    CACHE_STRIDE_KEY: tl.constexpr,
+    CACHE_STRIDE_VALUE: tl.constexpr,
 ):
     i_nh = tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -109,6 +117,17 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         p_h1_bv2 = tl.make_block_ptr(h_base, (K, V), (V, 1), (0, v_start2), (128, 64), (1, 0))
         tl.store(p_h1_bv2, b_h1_bv2.to(p_h1_bv2.dtype.element_ty), boundary_check=(0, 1))
+
+        # h remains in the output kernel's dtype. Reusable block checkpoints
+        # bypass that rounded history and come straight from the accumulator.
+        if STORE_CACHE_CHECKPOINTS:
+            cache_slot = tl.load(cache_checkpoint_slots + boh + i_t)
+            if cache_slot >= 0:
+                cache_base = cache_checkpoint_states + cache_slot * CACHE_STRIDE_SLOT + i_h * CACHE_STRIDE_HEAD
+                ptr1 = cache_base + offs_k * CACHE_STRIDE_KEY + offs_v1 * CACHE_STRIDE_VALUE
+                ptr2 = cache_base + offs_k * CACHE_STRIDE_KEY + offs_v2 * CACHE_STRIDE_VALUE
+                tl.store(ptr1, b_h1_bv1, mask=mask_kv1)
+                tl.store(ptr2, b_h1_bv2, mask=mask_kv2)
 
         offs_t_wv = (i_t * BT + tl.arange(0, BT))[:, None]
         offs_k_wv = tl.arange(0, 128)[None, :]
@@ -228,12 +247,17 @@ def chunk_gated_delta_rule_fwd_h(
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     checkpoint_positions: torch.Tensor | None = None,
     checkpoint_states: torch.Tensor | None = None,
+    cache_checkpoint_slots: torch.Tensor | None = None,
+    cache_checkpoint_states: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run unchanged recurrent chunks with an optional state side output.
 
     checkpoint_positions contains one local, END-inclusive token count per
     sequence; nonpositive entries disable capture for that sequence. Caller
     owns checkpoint_states [N, H, K, V]. The normal return tuple is unchanged.
+    Optional cache_checkpoint_slots maps flattened chunk indices to physical
+    slots (-1 disables a write); cache_checkpoint_states is a possibly strided
+    [slots, H, K, V] view of the FP32 pool. It is written before each chunk.
     """
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
@@ -266,6 +290,19 @@ def chunk_gated_delta_rule_fwd_h(
             raise ValueError("GDN checkpoint positions must be integer token counts")
         if not checkpoint_positions.is_contiguous() or not checkpoint_states.is_contiguous():
             raise ValueError("GDN checkpoint buffers must be contiguous")
+    cache_strides = (0, 0, 0, 0)
+    if (cache_checkpoint_slots is None) != (cache_checkpoint_states is None):
+        raise ValueError("cache checkpoint slots and state pool must be provided together")
+    if cache_checkpoint_states is not None:
+        if cache_checkpoint_slots.shape != (B * NT,) or cache_checkpoint_states.shape[1:] != (H, K, V):
+            raise ValueError("invalid GDN cache checkpoint shape")
+        if cache_checkpoint_states.ndim != 4 or cache_checkpoint_states.dtype != torch.float32:
+            raise ValueError("GDN reusable checkpoints require an FP32 state pool")
+        if cache_checkpoint_slots.device != k.device or cache_checkpoint_states.device != k.device:
+            raise ValueError("GDN cache checkpoint buffers must be on the input device")
+        if cache_checkpoint_slots.dtype not in (torch.int32, torch.int64) or not cache_checkpoint_slots.is_contiguous():
+            raise ValueError("GDN cache checkpoint slots must be contiguous integers")
+        cache_strides = cache_checkpoint_states.stride()
 
     # h must use k.dtype (bf16) to match q in chunk_fwd_kernel_o's tl.dot.
     # state_dtype only controls final_state (for pool compatibility).
@@ -300,6 +337,12 @@ def chunk_gated_delta_rule_fwd_h(
         h_update=h_update,
         checkpoint_positions=checkpoint_positions,
         checkpoint_states=checkpoint_states,
+        cache_checkpoint_slots=cache_checkpoint_slots,
+        cache_checkpoint_states=cache_checkpoint_states,
+        CACHE_STRIDE_SLOT=cache_strides[0],
+        CACHE_STRIDE_HEAD=cache_strides[1],
+        CACHE_STRIDE_KEY=cache_strides[2],
+        CACHE_STRIDE_VALUE=cache_strides[3],
         T=T,
         H=H,
         Hg=Hg,
