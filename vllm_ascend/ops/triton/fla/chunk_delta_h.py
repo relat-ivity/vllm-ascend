@@ -24,6 +24,7 @@ _CONDITIONS = ("seq7168",)
         "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "STORE_CHECKPOINT": lambda args: args["checkpoint_states"] is not None,
     }
 )
 @triton.jit(do_not_specialize=["T", "H", "Hg", "K", "V"])
@@ -39,6 +40,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     cu_seqlens,
     chunk_offsets,
     h_update,
+    checkpoint_positions,
+    checkpoint_states,
     T,
     H,
     Hg,
@@ -50,6 +53,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     STORE_FINAL_STATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    STORE_CHECKPOINT: tl.constexpr,
 ):
     i_nh = tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -70,6 +74,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_v = H * V
     stride_k = Hg * K
     stride_w = H * K
+    checkpoint_end = -1
+    if STORE_CHECKPOINT:
+        checkpoint_end = tl.load(checkpoint_positions + i_n)
 
     b_h1_bv1 = tl.zeros([128, 64], dtype=tl.float32)
     b_h1_bv2 = tl.zeros([128, 64], dtype=tl.float32)
@@ -137,6 +144,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_new1 = b_v1.to(tl.float32)
         b_v_new1 -= tl.dot(b_w, b_h1_bv1.to(b_w.dtype))
 
+        # Capture a partial chunk from the SAME WY residual and entry state.
+        # Never split/restart WY or alter the live recurrent accumulator.
+        if STORE_CHECKPOINT:
+            if i_t * BT < checkpoint_end and checkpoint_end < last_idx + 1:
+                checkpoint_g = tl.load(g_ptr + checkpoint_end - 1)
+                token_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
+                weights = tl.where(offs_t < checkpoint_end, safe_exp(checkpoint_g - token_g), 0.0)
+                partial_v = (b_v_new1 * weights[:, None]).to(k.dtype.element_ty)
+                snapshot = b_h1_bv1 * tl.exp(checkpoint_g) + tl.dot(b_k, partial_v)
+                ptr = checkpoint_states + i_nh * K * V + offs_k * V + offs_v1
+                tl.store(ptr, snapshot, mask=mask_kv1)
+
         if SAVE_NEW_VALUE:
             p_v_new1 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start1), (BT, 64), (1, 0))
             tl.store(p_v_new1, b_v_new1.to(p_v_new1.dtype.element_ty), boundary_check=(0, 1))
@@ -147,12 +166,25 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         b_v_new1 = b_v_new1.to(k.dtype.element_ty)
         b_h1_bv1 += tl.dot(b_k, b_v_new1)
+        if STORE_CHECKPOINT:
+            if checkpoint_end == last_idx + 1:
+                ptr = checkpoint_states + i_nh * K * V + offs_k * V + offs_v1
+                tl.store(ptr, b_h1_bv1, mask=mask_kv1)
 
         mask_v2 = (offs_t_v < T) & (offs_v2 < V)
         ptr_v2 = v_base + offs_t_v * stride_v + offs_v2 * 1
         b_v2 = tl.load(ptr_v2, mask=mask_v2, other=0.0)
         b_v_new2 = b_v2.to(tl.float32)
         b_v_new2 -= tl.dot(b_w, b_h1_bv2.to(b_w.dtype))
+        if STORE_CHECKPOINT:
+            if i_t * BT < checkpoint_end and checkpoint_end < last_idx + 1:
+                checkpoint_g = tl.load(g_ptr + checkpoint_end - 1)
+                token_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
+                weights = tl.where(offs_t < checkpoint_end, safe_exp(checkpoint_g - token_g), 0.0)
+                partial_v = (b_v_new2 * weights[:, None]).to(k.dtype.element_ty)
+                snapshot = b_h1_bv2 * tl.exp(checkpoint_g) + tl.dot(b_k, partial_v)
+                ptr = checkpoint_states + i_nh * K * V + offs_k * V + offs_v2
+                tl.store(ptr, snapshot, mask=mask_kv2)
 
         if SAVE_NEW_VALUE:
             p_v_new2 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start2), (BT, 64), (1, 0))
@@ -164,6 +196,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         b_v_new2 = b_v_new2.to(k.dtype.element_ty)
         b_h1_bv2 += tl.dot(b_k, b_v_new2)
+        if STORE_CHECKPOINT:
+            if checkpoint_end == last_idx + 1:
+                ptr = checkpoint_states + i_nh * K * V + offs_k * V + offs_v2
+                tl.store(ptr, b_h1_bv2, mask=mask_kv2)
 
     # epilogue
     if STORE_FINAL_STATE:
@@ -190,7 +226,15 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_offsets: torch.Tensor | None = None,
     state_dtype: torch.dtype | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    checkpoint_positions: torch.Tensor | None = None,
+    checkpoint_states: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run unchanged recurrent chunks with an optional state side output.
+
+    checkpoint_positions contains one local, END-inclusive token count per
+    sequence; nonpositive entries disable capture for that sequence. Caller
+    owns checkpoint_states [N, H, K, V]. The normal return tuple is unchanged.
+    """
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
     B, T, Hg, K, V = *k.shape, u.shape[-1]
@@ -211,6 +255,17 @@ def chunk_gated_delta_rule_fwd_h(
             chunk_offsets,
         )
     assert K <= 256, "current kernel does not support head dimension larger than 256."
+    if (checkpoint_positions is None) != (checkpoint_states is None):
+        raise ValueError("checkpoint positions and output must be provided together")
+    if checkpoint_states is not None:
+        if checkpoint_positions.shape != (N,) or checkpoint_states.shape != (N, H, K, V):
+            raise ValueError("invalid GDN checkpoint shape")
+        if checkpoint_positions.device != k.device or checkpoint_states.device != k.device:
+            raise ValueError("GDN checkpoint buffers must be on the input device")
+        if checkpoint_positions.dtype not in (torch.int32, torch.int64):
+            raise ValueError("GDN checkpoint positions must be integer token counts")
+        if not checkpoint_positions.is_contiguous() or not checkpoint_states.is_contiguous():
+            raise ValueError("GDN checkpoint buffers must be contiguous")
 
     # h must use k.dtype (bf16) to match q in chunk_fwd_kernel_o's tl.dot.
     # state_dtype only controls final_state (for pool compatibility).
@@ -243,6 +298,8 @@ def chunk_gated_delta_rule_fwd_h(
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         h_update=h_update,
+        checkpoint_positions=checkpoint_positions,
+        checkpoint_states=checkpoint_states,
         T=T,
         H=H,
         Hg=Hg,

@@ -418,6 +418,11 @@ def _run_all_mode_non_spec_recurrent(
             attn_metadata.num_prefills,
             transpose_state=transpose_state,
         )
+        chunk_meta = get_non_spec_chunked_prefill_meta(attn_metadata)
+        if getattr(attn_metadata, "kvb_checkpoint_states", None) is not None:
+            chunk_meta = copy(chunk_meta)
+            chunk_meta.checkpoint_positions = attn_metadata.kvb_checkpoint_positions
+            chunk_meta.checkpoint_states = attn_metadata.kvb_checkpoint_states
         core_attn_out_non_spec, last_recurrent_state, chunk_history = chunk_gated_delta_rule(
             q=query_non_spec,
             k=key_non_spec,
@@ -427,7 +432,7 @@ def _run_all_mode_non_spec_recurrent(
             initial_state=initial_state,
             output_final_state=True,
             cu_seqlens=non_spec_query_start_loc,
-            prebuilt_meta=get_non_spec_chunked_prefill_meta(attn_metadata),
+            prebuilt_meta=chunk_meta,
             head_first=False,
             use_qk_l2norm_in_kernel=True,
             return_intermediate_states=True,
@@ -590,6 +595,7 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
     context.kvb_gdn_segment_metadata = {}
     context.kvb_gdn_plan_log_owner = None
     context.kvb_gdn_cache_write_limits = {}
+    context.kvb_end_prefix_positions_cache = {}
     context.kvb_gdn_allow_reuse = enabled if allow_reuse is None else allow_reuse
     context.kvb_reuse_stats = {}
     context.kvb_reuse_block_size = None
@@ -639,6 +645,7 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
         context.kvb_gdn_segment_metadata = None
         context.kvb_gdn_plan_log_owner = None
         context.kvb_gdn_cache_write_limits = {}
+        context.kvb_end_prefix_positions_cache = None
         context.kvb_reuse_stats = None
         context.kvb_reuse_request_ids = None
 
@@ -797,10 +804,77 @@ def _log_kvb_gdn_plan(
     packed = packed_blocker is None
     logger.debug(
         "KVB GDN PLAN request=%s layer=%s step=[%d,%d) block_size=%d "
-        "core_calls=%d compute=%s reuse=%s packed_forwards=%d packed_blocker=%s",
+        "core_calls=%d compute=%s reuse=%s packed_forwards=%d dense_forwards=%d packed_blocker=%s",
         request_id, layer.prefix, start, step_end, block_size,
-        0 if packed else len(computed), computed, reused, int(packed), packed_blocker,
+        0 if packed else len(computed), computed, reused, int(packed),
+        1 if packed else len(computed), packed_blocker,
     )
+
+
+def end_prefix_conv_snapshot(inputs, initial, end):
+    """Materialize only the pre-convolution history window at a token count."""
+    width = initial.shape[-2]
+    if not 0 <= end <= inputs.shape[0]:
+        raise ValueError("END convolution position is outside the compute span")
+    first = max(0, end - width)
+    window = inputs[first:end].to(initial.dtype)
+    missing = width - window.shape[0]
+    if missing:
+        return torch.cat((initial[-missing:], window), dim=0)
+    return window.clone()
+
+
+def end_prefix_positions(context, positions, device):
+    """Upload the same checkpoint plan once for all layers in this forward."""
+    cache = getattr(context, "kvb_end_prefix_positions_cache", None)
+    if cache is None:
+        cache = context.kvb_end_prefix_positions_cache = {}
+    key = (tuple(positions), torch.device(device))
+    if key not in cache:
+        cache[key] = torch.tensor(positions, dtype=torch.int32, device=device)
+    return cache[key]
+
+
+def prepare_end_prefix_checkpoint(layer, mixed_qkv, metadata, context, caches):
+    """Attach a side output to ordinary/segmented GDN without splitting it."""
+    targets = getattr(context, "kvb_end_prefix_targets", {})
+    if not targets or not getattr(metadata, "is_all_mode", False) or not metadata.num_prefills:
+        return metadata
+    span = getattr(metadata, "kvb_end_prefix_range", None)
+    if span is not None:
+        rid, start, length = span
+        rows = [(0, rid, start, 0, length, metadata.kvb_segment_slots[0])]
+    else:
+        inputs = getattr(context, "kvb_gdn_inputs", None)
+        if inputs is None:
+            return metadata
+        _, sources, initialized = get_kvb_gdn_host_metadata(context, metadata)
+        rows = [
+            (index - metadata.num_decodes, rid, inputs["positions"][index],
+             *inputs["query_start_loc"][index:index + 2], sources[index] if initialized[index] else -1)
+            for index, rid in enumerate(inputs["request_ids"])
+            if metadata.num_decodes <= index < metadata.num_decodes + metadata.num_prefills
+        ]
+    selected = [(row, rid, target - start, begin, source)
+                for row, rid, start, begin, end, source in rows
+                if (target := targets.get(rid)) is not None and start < target <= start + end - begin]
+    if not selected:
+        return metadata
+    conv, state, _ = caches
+    transpose = layer.gqa_interleaved_layout
+    shape = state.shape[1:] if not transpose else (*state.shape[1:-2], state.shape[-1], state.shape[-2])
+    snapshots = state.new_empty((metadata.num_prefills, *shape))
+    positions = [-1] * metadata.num_prefills
+    for row, rid, position, begin, source in selected:
+        initial = conv[source] if source >= 0 else torch.zeros_like(conv[0])
+        conv_snapshot = end_prefix_conv_snapshot(mixed_qkv[begin:], initial, position)
+        ssm_snapshot = snapshots[row].transpose(-1, -2) if transpose else snapshots[row]
+        context.kvb_end_prefix_states.setdefault(rid, {})[layer.prefix] = (conv_snapshot, ssm_snapshot)
+        positions[row] = position
+    metadata = copy(metadata)
+    metadata.kvb_checkpoint_positions = end_prefix_positions(context, positions, mixed_qkv.device)
+    metadata.kvb_checkpoint_states = snapshots
+    return metadata
 
 
 def run_segmented_gdn(layer, hidden_states, output, context, dense_forward, packed_forward=None):
@@ -924,8 +998,8 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 merge_compute_from=cache_write_limit if is_prefill else None,
             ))
             end_prefix = end_prefix_targets.get(rid)
-            split_at = {end_prefix} if end_prefix is not None else set()
-            if rid in resumed and start % block_size:
+            split_at = set()
+            if rid in resumed and start % block_size and not private:
                 split_at.add((start // block_size + 1) * block_size)
             if split_at:
                 split_segments = []
@@ -938,8 +1012,6 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 packed_blocker = "unsupported_forward"
             elif cross_step_state is not None:
                 packed_blocker = "cross_step_input"
-            elif end_prefix is not None and end_prefix != step_end:
-                packed_blocker = "end_prefix_checkpoint"
             elif not private or cache_write_limit > start:
                 packed_blocker = "publishable_checkpoints"
             elif (
@@ -964,8 +1036,20 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 lengths = (left_end - begin, end - right_begin)
                 packed = torch.cat((hidden_states[begin:left_end], hidden_states[right_begin:end]))
                 packed_output = output.new_empty((sum(lengths), *output.shape[1:]))
+                checkpoint = None
+                if end_prefix is not None and end_prefix != step_end:
+                    if start < end_prefix <= hit_start:
+                        checkpoint = (rid, 0, end_prefix - start)
+                    elif hit_end <= end_prefix <= step_end:
+                        checkpoint = (rid, 1, end_prefix - hit_end)
+                    else:
+                        for hit_index, hit in enumerate(packed_hits):
+                            if end_prefix == hit["destination_start"] + hit["length"]:
+                                checkpoint = (rid, "reuse", hit_index)
+                                break
                 final_state, final_conv = packed_forward(
                     packed, packed_output, kvb_pair=(lengths, source, packed_hits),
+                    **({"kvb_checkpoint": checkpoint} if checkpoint is not None else {}),
                 )
                 output[begin:left_end].copy_(packed_output[:lengths[0]])
                 output[right_begin:end].copy_(packed_output[lengths[0]:])
@@ -1062,6 +1146,7 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                     g_destination=destination if publish else None,
                 )
                 context.attn_metadata = {layer.prefix: meta}
+                meta.kvb_end_prefix_range = (rid, first, last - first)
                 token = begin + first - start
                 dense_forward(hidden_states[token : token + last - first], output[token : token + last - first])
                 has_initial = True
@@ -1163,7 +1248,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             getattr(context, "kvb_gdn_meta", {}).get(self.prefix)
             or getattr(context, "kvb_gdn_cross_step_inputs", {}).get(self.prefix)
             or has_private_gdn_prefill(context, self.prefix)
-            or getattr(context, "kvb_end_prefix_targets", {})
         ):
             run_segmented_gdn(
                 self,
@@ -1186,7 +1270,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         self, request_id, [], context=context,
                     )
 
-    def _forward_dense(self, hidden_states, output, *, segmented=False, kvb_pair=None):
+    def _forward_dense(self, hidden_states, output, *, segmented=False, kvb_pair=None, kvb_checkpoint=None):
         """
         Forward pass with three parts:
         1. Input projection
@@ -1225,7 +1309,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
         if kvb_pair is not None:
-            core_attn_out, final_state, final_conv = self._forward_kvb_pair(mixed_qkv, b, a, *kvb_pair)
+            core_attn_out, final_state, final_conv = self._forward_kvb_pair(
+                mixed_qkv, b, a, *kvb_pair, checkpoint=kvb_checkpoint,
+            )
         else:
             core_attn_out = torch.zeros(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -1253,7 +1339,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if kvb_pair is not None:
             return final_state, final_conv
 
-    def _forward_kvb_pair(self, mixed_qkv, b, a, lengths, source, hits):
+    def _forward_kvb_pair(self, mixed_qkv, b, a, lengths, source, hits, *, checkpoint=None):
         """Batch two private misses around a contiguous run of hits."""
         context = get_forward_context()
         conv, state, _ = self.kv_cache
@@ -1262,6 +1348,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if source >= 0:
             conv_work[0].copy_(conv[source])
         conv_work[1].copy_(hits[-1]["conv"][-1])
+        checkpoint_state = checkpoint_conv = None
+        if checkpoint is not None:
+            _, side, position = checkpoint
+            if side == "reuse":
+                checkpoint_conv = hits[position]["conv"][-1].clone()
+            else:
+                side_inputs = mixed_qkv[:left] if side == 0 else mixed_qkv[left:]
+                initial_conv = conv_work[side] if side == 1 or source >= 0 else torch.zeros_like(conv[0])
+                checkpoint_conv = end_prefix_conv_snapshot(side_inputs, initial_conv, position)
+            checkpoint_state = state.new_empty((1, *state.shape[1:]))
+
+        def checkpoint_args(side):
+            if checkpoint is None or checkpoint[1] != side or checkpoint[2] in (0, lengths[side]):
+                return {}
+            return {
+                "checkpoint_positions": end_prefix_positions(context, [checkpoint[2]], state.device),
+                "checkpoint_states": checkpoint_state,
+            }
         weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
         mixed_qkv = torch.ops._C_ascend.npu_causal_conv1d_custom(
             mixed_qkv, weights.transpose(0, 1),
@@ -1286,17 +1390,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             k[:, :left], w[:, :left], u[:, :left], g[:, :left],
             initial_state=initial, output_final_state=True, state_dtype=state.dtype,
             out=(h[:, :left_chunks], v_new[:, :left]),
+            **checkpoint_args(0),
         )
+        if checkpoint is not None and checkpoint[1] == 0 and checkpoint[2] == left:
+            checkpoint_state.copy_(boundary)
         # Worker metadata describes each hit block separately. Preserve the
         # same composition order and state dtype as the segmented fallback.
         initial = boundary
-        for hit in hits:
+        for hit_index, hit in enumerate(hits):
             initial = compose_reused_gdn_states(hit["states"][-1:], hit["log_decay"][-1:], initial[0]).to(state.dtype)
+            if checkpoint is not None and checkpoint[1:] == ("reuse", hit_index):
+                checkpoint_state.copy_(initial)
+        if checkpoint is not None and checkpoint[1] == 1 and checkpoint[2] == 0:
+            checkpoint_state.copy_(initial)
         _, _, final_state = chunk_gated_delta_rule_fwd_h(
             k[:, left:], w[:, left:], u[:, left:], g[:, left:],
             initial_state=initial, output_final_state=True, state_dtype=state.dtype,
             out=(h[:, left_chunks:], v_new[:, left:]),
+            **checkpoint_args(1),
         )
+        if checkpoint is not None:
+            if checkpoint[1] == 1 and checkpoint[2] == right:
+                checkpoint_state.copy_(final_state)
+            context.kvb_end_prefix_states.setdefault(checkpoint[0], {})[self.prefix] = (
+                checkpoint_conv, checkpoint_state[0],
+            )
         result = chunk_fwd_o(
             q=q, k=k, v=v_new, h=h, g=g, scale=k.shape[-1] ** -0.5,
             cu_seqlens=meta.cu_seqlens, chunk_offsets=meta.chunk_offsets_chunk64,
@@ -1333,6 +1451,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = getattr(forward_context, "kvb_gdn_work_cache", None) or self.kv_cache
+        attn_metadata = prepare_end_prefix_checkpoint(
+            self, mixed_qkv, attn_metadata, forward_context, self_kv_cache,
+        )
         conv_state = self_kv_cache[0].transpose(-1, -2)
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
