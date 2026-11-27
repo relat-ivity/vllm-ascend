@@ -662,13 +662,19 @@ def compose_reused_gdn_states(clean, log_decay, initial):
     return clean.float() + decay * initial.float().unsqueeze(0)
 
 
-def iter_compute_and_reuse_segments(start, length, block_size, hits, *, allow_ahead=False, merge_compute_from=None):
+def iter_compute_and_reuse_segments(
+    start, length, block_size, hits, *, allow_ahead=False, allow_unaligned_ahead=False, merge_compute_from=None,
+):
     """Yield compute/reuse spans, coalescing misses from the cache write limit."""
     cursor, end = start, start + length
     for hit in sorted(hits, key=lambda hit: hit["destination_start"]):
         first = hit["destination_start"]
         last = first + hit["length"]
-        ahead = allow_ahead and "next_step_state" in hit and end % block_size == 0 and 0 < last - end < block_size
+        ahead = (
+            allow_ahead and "next_step_state" in hit
+            and (end % block_size == 0 or allow_unaligned_ahead)
+            and 0 < last - end < block_size
+        )
         if first < cursor or first >= end or (last > end and not ahead) or last <= first or (last - first) % block_size:
             raise ValueError("KVB spans must be disjoint, in-range complete source blocks")
         while cursor < first:
@@ -1024,6 +1030,7 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
             # Validate the complete execution plan before modifying any cache.
             segments = list(iter_compute_and_reuse_segments(
                 compute_start, step_end - compute_start, block_size, hits, allow_ahead=True,
+                allow_unaligned_ahead=rid in resumed and private and cache_write_limit <= start,
                 merge_compute_from=cache_write_limit if is_prefill else None,
             ))
             end_prefix = end_prefix_targets.get(rid)
