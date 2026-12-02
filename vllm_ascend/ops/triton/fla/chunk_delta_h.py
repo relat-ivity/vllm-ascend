@@ -17,6 +17,39 @@ from .utils import prepare_chunk_indices, prepare_chunk_offsets, safe_exp
 _CONDITIONS = ("seq7168",)
 
 
+@triton.jit
+def apply_kvb_jumps(
+    state, clean, decay, first, stop, head, H, K, V, key, value, mask,
+    snapshots, jump_output, STORE_CHECKPOINT: tl.constexpr,
+):
+    for jump in range(first, stop):
+        base = clean + (jump * H + head) * K * V
+        update = tl.load(base + key * V + value, mask=mask, other=0.0)
+        factor = tl.load(decay + jump * H + head)
+        state = update + factor * state
+        if STORE_CHECKPOINT:
+            output = tl.load(jump_output + jump)
+            if output >= 0:
+                ptr = snapshots + (output * H + head) * K * V + key * V + value
+                tl.store(ptr, state, mask=mask)
+    return state
+
+
+@triton.jit
+def store_partial_checkpoint(
+    output, index, position, last_idx, tile, BT, k, v, state, g_ptr,
+    offs_t, mask_t, offs_k, offs_v, mask_kv, K, V,
+):
+    if tile * BT < position and position <= last_idx + 1:
+        checkpoint_g = tl.load(g_ptr + position - 1)
+        token_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
+        weights = tl.where(offs_t < position, safe_exp(checkpoint_g - token_g), 0.0)
+        residual = (v * weights[:, None]).to(k.dtype)
+        snapshot = state * tl.exp(checkpoint_g) + tl.dot(k, residual)
+        ptr = output + index * K * V + offs_k * V + offs_v
+        tl.store(ptr, snapshot, mask=mask_kv)
+
+
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
@@ -25,6 +58,8 @@ _CONDITIONS = ("seq7168",)
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "STORE_CHECKPOINT": lambda args: args["checkpoint_states"] is not None,
+        "USE_KVB_CHAIN": lambda args: args["chain_tiles"] is not None,
+        "STORE_RECOMPUTE_CHECKPOINTS": lambda args: args["recompute_states"] is not None,
         "STORE_CACHE_CHECKPOINTS": lambda args: args["cache_checkpoint_states"] is not None,
     }
 )
@@ -40,11 +75,17 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     ht,
     cu_seqlens,
     chunk_offsets,
-    h_update,
     checkpoint_positions,
     checkpoint_states,
     cache_checkpoint_slots,
     cache_checkpoint_states,
+    recompute_tiles,
+    recompute_states,
+    chain_tiles,
+    chain_clean,
+    chain_decay,
+    chain_outputs,
+    chain_snapshots,
     T,
     H,
     Hg,
@@ -58,6 +99,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     IS_VARLEN: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
     STORE_CACHE_CHECKPOINTS: tl.constexpr,
+    STORE_RECOMPUTE_CHECKPOINTS: tl.constexpr,
+    USE_KVB_CHAIN: tl.constexpr,
+    RECOMPUTE_WIDTH: tl.constexpr,
+    STORE_CHAIN_CHECKPOINTS: tl.constexpr,
     CACHE_STRIDE_SLOT: tl.constexpr,
     CACHE_STRIDE_HEAD: tl.constexpr,
     CACHE_STRIDE_KEY: tl.constexpr,
@@ -66,7 +111,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     i_nh = tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     T_max = 1 * T
-    if IS_VARLEN:
+    if USE_KVB_CHAIN:
+        NT = tl.load(chain_tiles)
+        bos, boh = 0, 0
+    elif IS_VARLEN:
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int32),
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
@@ -108,9 +156,29 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         ptr_h0_bv2 = h0_ptr + offs_k * V + offs_v2 * 1
         b_h1_bv2 += tl.load(ptr_h0_bv2, mask=mask_kv2, other=0.0).to(tl.float32)
 
-    # main recurrence
-    for i_t in range(NT):
-        h_base = h + (boh + i_t) * H * K * V + i_h * K * V
+    # The packed WY/output layout has one row per compute span. A chain
+    # program instead follows one request across all of its spans and jumps.
+    for tile in range(NT):
+        i_t = tile
+        if USE_KVB_CHAIN:
+            layout = chain_tiles + 1 + 5 * tile
+            bos = tl.load(layout)
+            T = tl.load(layout + 1)
+            i_t = tl.load(layout + 2)
+            first_jump = tl.load(layout + 3)
+            last_jump = tl.load(layout + 4)
+            b_h1_bv1 = apply_kvb_jumps(
+                b_h1_bv1, chain_clean, chain_decay, first_jump, last_jump,
+                i_h, H, K, V, offs_k, offs_v1, mask_kv1,
+                chain_snapshots, chain_outputs, STORE_CHAIN_CHECKPOINTS,
+            )
+            b_h1_bv2 = apply_kvb_jumps(
+                b_h1_bv2, chain_clean, chain_decay, first_jump, last_jump,
+                i_h, H, K, V, offs_k, offs_v2, mask_kv2,
+                chain_snapshots, chain_outputs, STORE_CHAIN_CHECKPOINTS,
+            )
+        flat_tile = boh + tile
+        h_base = h + flat_tile * H * K * V + i_h * K * V
 
         p_h1_bv1 = tl.make_block_ptr(h_base, (K, V), (V, 1), (0, v_start1), (128, 64), (1, 0))
         tl.store(p_h1_bv1, b_h1_bv1.to(p_h1_bv1.dtype.element_ty), boundary_check=(0, 1))
@@ -175,6 +243,17 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 ptr = checkpoint_states + i_nh * K * V + offs_k * V + offs_v1
                 tl.store(ptr, snapshot, mask=mask_kv1)
 
+        if STORE_RECOMPUTE_CHECKPOINTS:
+            for point in tl.static_range(RECOMPUTE_WIDTH):
+                entry = recompute_tiles + 2 * (flat_tile * RECOMPUTE_WIDTH + point)
+                recompute_position = tl.load(entry)
+                recompute_index = tl.load(entry + 1)
+                store_partial_checkpoint(
+                    recompute_states, recompute_index * H + i_h, recompute_position,
+                    last_idx, i_t, BT, b_k, b_v_new1, b_h1_bv1, g_ptr,
+                    offs_t, mask_t, offs_k, offs_v1, mask_kv1, K, V,
+                )
+
         if SAVE_NEW_VALUE:
             p_v_new1 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start1), (BT, 64), (1, 0))
             tl.store(p_v_new1, b_v_new1.to(p_v_new1.dtype.element_ty), boundary_check=(0, 1))
@@ -205,6 +284,17 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 ptr = checkpoint_states + i_nh * K * V + offs_k * V + offs_v2
                 tl.store(ptr, snapshot, mask=mask_kv2)
 
+        if STORE_RECOMPUTE_CHECKPOINTS:
+            for point in tl.static_range(RECOMPUTE_WIDTH):
+                entry = recompute_tiles + 2 * (flat_tile * RECOMPUTE_WIDTH + point)
+                recompute_position = tl.load(entry)
+                recompute_index = tl.load(entry + 1)
+                store_partial_checkpoint(
+                    recompute_states, recompute_index * H + i_h, recompute_position,
+                    last_idx, i_t, BT, b_k, b_v_new2, b_h1_bv2, g_ptr,
+                    offs_t, mask_t, offs_k, offs_v2, mask_kv2, K, V,
+                )
+
         if SAVE_NEW_VALUE:
             p_v_new2 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start2), (BT, 64), (1, 0))
             tl.store(p_v_new2, b_v_new2.to(p_v_new2.dtype.element_ty), boundary_check=(0, 1))
@@ -219,6 +309,21 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             if checkpoint_end == last_idx + 1:
                 ptr = checkpoint_states + i_nh * K * V + offs_k * V + offs_v2
                 tl.store(ptr, b_h1_bv2, mask=mask_kv2)
+
+    if USE_KVB_CHAIN:
+        tail = chain_tiles + 1 + 5 * NT
+        first_jump = tl.load(tail)
+        last_jump = tl.load(tail + 1)
+        b_h1_bv1 = apply_kvb_jumps(
+            b_h1_bv1, chain_clean, chain_decay, first_jump, last_jump,
+            i_h, H, K, V, offs_k, offs_v1, mask_kv1,
+            chain_snapshots, chain_outputs, STORE_CHAIN_CHECKPOINTS,
+        )
+        b_h1_bv2 = apply_kvb_jumps(
+            b_h1_bv2, chain_clean, chain_decay, first_jump, last_jump,
+            i_h, H, K, V, offs_k, offs_v2, mask_kv2,
+            chain_snapshots, chain_outputs, STORE_CHAIN_CHECKPOINTS,
+        )
 
     # epilogue
     if STORE_FINAL_STATE:
@@ -249,6 +354,8 @@ def chunk_gated_delta_rule_fwd_h(
     checkpoint_states: torch.Tensor | None = None,
     cache_checkpoint_slots: torch.Tensor | None = None,
     cache_checkpoint_states: torch.Tensor | None = None,
+    recompute_checkpoints: tuple[torch.Tensor, torch.Tensor] | None = None,
+    chain: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run unchanged recurrent chunks with an optional state side output.
 
@@ -311,7 +418,10 @@ def chunk_gated_delta_rule_fwd_h(
         v_new = torch.empty_like(u) if save_new_value else None
     else:
         h, v_new = out
-    h_update = k.new_empty(B, NT, H, K, K)
+    recompute_tiles, recompute_states = recompute_checkpoints or (None, None)
+    chain_tiles, chain_clean, chain_decay, chain_outputs, chain_snapshots = chain or (None, None, None, None, None)
+    if chain is not None:
+        N = 1
     final_state = (
         k.new_empty(N, H, K, V, dtype=state_dtype if state_dtype is not None else torch.float32)
         if output_final_state
@@ -334,11 +444,19 @@ def chunk_gated_delta_rule_fwd_h(
         ht=final_state,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
-        h_update=h_update,
+        chain_tiles=chain_tiles,
+        chain_clean=chain_clean,
+        chain_decay=chain_decay,
+        chain_outputs=chain_outputs,
+        chain_snapshots=chain_snapshots,
+        recompute_tiles=recompute_tiles,
+        recompute_states=recompute_states,
         checkpoint_positions=checkpoint_positions,
         checkpoint_states=checkpoint_states,
         cache_checkpoint_slots=cache_checkpoint_slots,
         cache_checkpoint_states=cache_checkpoint_states,
+        STORE_CHAIN_CHECKPOINTS=chain_outputs is not None,
+        RECOMPUTE_WIDTH=0 if recompute_tiles is None else recompute_tiles.shape[1] // 2,
         CACHE_STRIDE_SLOT=cache_strides[0],
         CACHE_STRIDE_HEAD=cache_strides[1],
         CACHE_STRIDE_KEY=cache_strides[2],
