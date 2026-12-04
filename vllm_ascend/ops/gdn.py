@@ -602,7 +602,6 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
     context.kvb_gdn_segment_metadata = {}
     context.kvb_gdn_plan_log_owner = None
     context.kvb_gdn_cache_write_limits = {}
-    context.kvb_recompute_enabled = False
     context.kvb_recompute_targets = {}
     context.kvb_recompute_states = {}
     context.kvb_end_prefix_positions_cache = {}
@@ -656,7 +655,6 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
         context.kvb_gdn_segment_metadata = None
         context.kvb_gdn_plan_log_owner = None
         context.kvb_gdn_cache_write_limits = {}
-        context.kvb_recompute_enabled = False
         context.kvb_recompute_targets = {}
         context.kvb_recompute_states = {}
         context.kvb_end_prefix_positions_cache = None
@@ -809,7 +807,8 @@ def _log_kvb_gdn_execution(layer, request_id, composed, carried=(), *, context):
 
 
 def _log_kvb_gdn_plan(
-    layer, request_id, start, length, block_size, segments, *, context, carried=(), packed_blocker="aligned_path",
+    layer, request_id, start, length, block_size, segments, *, context, carried=(),
+    packed_blocker="aligned_path", recompute_chain=False,
 ):
     """Report the dispatch path and token spans on the first GDN layer of TP rank zero."""
     if not logger.isEnabledFor(logging.DEBUG) or getattr(context, "kvb_reuse_log_rank", 0) != 0:
@@ -827,10 +826,10 @@ def _log_kvb_gdn_plan(
     packed = packed_blocker is None
     logger.debug(
         "KVB GDN PLAN request=%s layer=%s step=[%d,%d) block_size=%d "
-        "core_calls=%d compute=%s reuse=%s packed_forwards=%d dense_forwards=%d packed_blocker=%s",
+        "core_calls=%d compute=%s reuse=%s packed_forwards=%d dense_forwards=%d packed_blocker=%s recompute_chain=%d",
         request_id, layer.prefix, start, step_end, block_size,
         0 if packed else len(computed), computed, reused, int(packed),
-        1 if packed else len(computed), packed_blocker,
+        1 if packed else len(computed), packed_blocker, int(recompute_chain),
     )
 
 
@@ -975,10 +974,10 @@ def prepare_recompute_checkpoints(layer, metadata, context, state):
 def run_segmented_gdn(layer, hidden_states, output, context, dense_forward, packed_forward=None):
     """Run original GDN kernels only on misses and compose all hit checkpoints."""
     layer_hits = context.kvb_gdn_meta.get(layer.prefix, {})
-    if getattr(context, "kvb_recompute_enabled", False) or getattr(
-        context, "kvb_gdn_cross_step_inputs", {},
-    ).get(layer.prefix) or any(
-        span["destination_start"] % span["block_size"] for spans in layer_hits.values() for span in spans
+    if getattr(context, "kvb_gdn_cross_step_inputs", {}).get(layer.prefix) or any(
+        span["destination_start"] % span["block_size"]
+        or span.get("checkpoint_start", span["destination_start"]) != span["destination_start"]
+        for spans in layer_hits.values() for span in spans
     ) or has_private_gdn_prefill(context, layer.prefix) or getattr(context, "kvb_end_prefix_targets", {}):
         return _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dense_forward, packed_forward)
     inputs = context.kvb_gdn_inputs
@@ -1041,6 +1040,13 @@ def run_segmented_gdn(layer, hidden_states, output, context, dense_forward, pack
             )
     finally:
         context.attn_metadata = original
+
+
+def needs_kvb_recompute_chain(segments, step_start):
+    """Use the chain only when a head trim leaves multiple compute spans."""
+    if not any(hit is not None and hit.get("recompute_until", 0) > step_start for _, _, hit in segments):
+        return False
+    return sum(hit is None for _, _, hit in segments) > 1
 
 
 def build_kvb_chain_layout(segments, checkpoints):
@@ -1137,12 +1143,12 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                     split_segments.extend((a, b, hit) for a, b in zip(bounds, bounds[1:]))
                 segments = split_segments
             if (
-                getattr(context, "kvb_recompute_enabled", False) and packed_forward is not None
-                and is_prefill and private and any(hit is None for _, _, hit in segments)
+                packed_forward is not None and is_prefill and private
+                and state.dtype == torch.float32 and needs_kvb_recompute_chain(segments, start)
             ):
                 _log_kvb_gdn_plan(
                     layer, rid, start, end - begin, block_size, segments,
-                    context=context, carried=carried, packed_blocker=None,
+                    context=context, carried=carried, packed_blocker=None, recompute_chain=True,
                 )
                 computed = [(a, b) for a, b, hit in segments if hit is None]
                 pieces = [hidden_states[begin + a - start : begin + b - start] for a, b in computed]
@@ -1150,12 +1156,6 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 packed_output = output.new_empty((packed.shape[0], *output.shape[1:]))
                 publish = {last: table[(last - 1) // block_size] for _, last in computed if last <= cache_write_limit}
                 cuts = getattr(context, "kvb_recompute_targets", {}).get(rid, ())
-                chain_segments = []
-                for first, last, hit in segments:
-                    if hit is None and chain_segments and chain_segments[-1][2] is None:
-                        chain_segments[-1] = (chain_segments[-1][0], last, None)
-                    else:
-                        chain_segments.append((first, last, hit))
                 capture_positions = sorted({
                     position for position in (*publish, *cuts, end_prefix) if position is not None
                     and any(a < position <= b if hit is None else position == b for a, b, hit in segments)
@@ -1163,7 +1163,7 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 checkpoint_indices = {position: i for i, position in enumerate(capture_positions)}
                 initial = None if cross_step_state is None else cross_step_state["layers"][layer.prefix]
                 final_state, final_conv, snapshots, raw_g = packed_forward(
-                    packed, packed_output, kvb_chain=(chain_segments, source, initial, checkpoint_indices),
+                    packed, packed_output, kvb_chain=(segments, source, initial, checkpoint_indices),
                 )
                 cursor = 0
                 for first, last in computed:
@@ -1546,30 +1546,34 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             conv_history, recurrent = torch.zeros_like(conv[0]), None
         lengths = tuple(end - start for start, end in zip(counts, counts[1:]))
-        conv_inputs, conv_captures, hits = [], {}, []
+        conv_inputs, initial_modes, conv_captures, hits = [], [], {}, []
+        has_conv_history = initial is not None or source >= 0
         row = 0
         for first, last, hit in segments:
             if hit is not None:
                 hits.append(hit)
                 conv_history = compose_reused_conv_history(hit, conv_history)
+                has_conv_history = True
                 if last in checkpoints:
                     conv_captures[last] = conv_history
                 continue
             raw = mixed_qkv[counts[row] : counts[row + 1]]
             conv_inputs.append(conv_history)
+            initial_modes.append(int(has_conv_history))
             for position in checkpoints:
                 if first < position < last:
                     conv_captures[position] = end_prefix_conv_snapshot(raw, conv_history, position - first)
             conv_history = end_prefix_conv_snapshot(raw, conv_history, last - first)
             if last in checkpoints:
                 conv_captures[last] = conv_history
+            has_conv_history = True
             row += 1
         conv_work = torch.stack(conv_inputs)
         weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
         mixed_qkv = torch.ops._C_ascend.npu_causal_conv1d_custom(
             mixed_qkv, weights.transpose(0, 1), conv_state=conv_work, bias_opt=self.conv1d.bias,
             query_start_loc_opt=tuple(counts), cache_indices_opt=tuple(range(row)),
-            initial_state_mode_opt=(1,) * row, num_accepted_tokens_opt=[],
+            initial_state_mode_opt=tuple(initial_modes), num_accepted_tokens_opt=[],
             activation_mode=int(bool(self.activation)), pad_slot_id=PAD_SLOT_ID, run_mode=0,
         )
         q, k, v = self.rearrange_mixed_qkv(mixed_qkv)
@@ -1599,7 +1603,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             cu_seqlens=meta.cu_seqlens, chunk_offsets=meta.chunk_offsets_chunk64,
         )
         captured = {position: (snapshots[index], conv_captures[position]) for position, index in checkpoints.items()}
-        return result.squeeze(0), (final_state[0], conv_history, captured, raw_g.squeeze(0))
+        final_conv = conv_work[-1] if segments[-1][2] is None else conv_history
+        if segments[-1][1] in captured:
+            captured[segments[-1][1]] = (final_state[0], final_conv)
+        return result.squeeze(0), (final_state[0], final_conv, captured, raw_g.squeeze(0))
 
     def _forward_kvb_pair(self, mixed_qkv, b, a, lengths, source, hits, *, checkpoint=None):
         """Batch two private misses around a contiguous run of hits."""
