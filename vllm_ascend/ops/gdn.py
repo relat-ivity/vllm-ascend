@@ -427,6 +427,8 @@ def _run_all_mode_non_spec_recurrent(
             chunk_meta.checkpoint_positions = attn_metadata.kvb_checkpoint_positions
             chunk_meta.checkpoint_states = attn_metadata.kvb_checkpoint_states
         if recompute := getattr(attn_metadata, "kvb_recompute_checkpoints", None):
+            if recompute[0].shape[0] != chunk_meta.chunk_indices_chunk64.shape[0]:
+                raise ValueError("GDN recompute checkpoint tile layout does not match prefill metadata")
             chunk_meta = copy(chunk_meta)
             chunk_meta.recompute_checkpoints = recompute
         core_attn_out_non_spec, last_recurrent_state, chunk_history = chunk_gated_delta_rule(
@@ -894,6 +896,7 @@ def prepare_end_prefix_checkpoint(layer, mixed_qkv, metadata, context, caches):
     targets = getattr(context, "kvb_end_prefix_targets", {})
     if not targets or not getattr(metadata, "is_all_mode", False) or not metadata.num_prefills:
         return metadata
+    num_sequences = metadata.num_decodes + metadata.num_prefills
     span = getattr(metadata, "kvb_end_prefix_range", None)
     if span is not None:
         rid, start, length = span
@@ -904,10 +907,10 @@ def prepare_end_prefix_checkpoint(layer, mixed_qkv, metadata, context, caches):
             return metadata
         _, sources, initialized = get_kvb_gdn_host_metadata(context, metadata)
         rows = [
-            (index - metadata.num_decodes, rid, inputs["positions"][index],
+            (index, rid, inputs["positions"][index],
              *inputs["query_start_loc"][index:index + 2], sources[index] if initialized[index] else -1)
             for index, rid in enumerate(inputs["request_ids"])
-            if metadata.num_decodes <= index < metadata.num_decodes + metadata.num_prefills
+            if metadata.num_decodes <= index < num_sequences
         ]
     selected = [(row, rid, target - start, begin, source)
                 for row, rid, start, begin, end, source in rows
@@ -917,8 +920,9 @@ def prepare_end_prefix_checkpoint(layer, mixed_qkv, metadata, context, caches):
     conv, state, _ = caches
     transpose = layer.gqa_interleaved_layout
     shape = state.shape[1:] if not transpose else (*state.shape[1:-2], state.shape[-1], state.shape[-2])
-    snapshots = state.new_empty((metadata.num_prefills, *shape))
-    positions = [-1] * metadata.num_prefills
+    # The non-spec recurrent kernel indexes rows in the whole decode/prefill batch.
+    snapshots = state.new_empty((num_sequences, *shape))
+    positions = [-1] * num_sequences
     for row, rid, position, begin, source in selected:
         initial = conv[source] if source >= 0 else torch.zeros_like(conv[0])
         conv_snapshot = end_prefix_conv_snapshot(mixed_qkv[begin:], initial, position)
@@ -935,18 +939,21 @@ def prepare_recompute_checkpoints(layer, metadata, context, state):
     targets = getattr(context, "kvb_recompute_targets", {})
     if not targets or not getattr(metadata, "is_all_mode", False) or not metadata.num_prefills:
         return metadata
+    tiles, captures = [], []
     span = getattr(metadata, "kvb_end_prefix_range", None)
     if span is not None:
         rows = (span,)
     else:
         inputs = context.kvb_gdn_inputs
         starts = inputs["query_start_loc"]
+        # Decode rows still occupy flattened tiles in the mixed-batch chunk kernel.
+        decode_tiles = sum(triton.cdiv(starts[i + 1] - starts[i], 64) for i in range(metadata.num_decodes))
+        tiles.extend([(-1, -1)] * decode_tiles)
         rows = (
             (rid, inputs["positions"][i], starts[i + 1] - starts[i])
             for i, rid in enumerate(inputs["request_ids"])
             if metadata.num_decodes <= i < metadata.num_decodes + metadata.num_prefills
         )
-    tiles, captures = [], []
     for rid, start, length in rows:
         first_tile = len(tiles)
         tiles.extend([(-1, -1)] * triton.cdiv(length, 64))
