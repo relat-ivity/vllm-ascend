@@ -16,6 +16,7 @@
 #
 
 import logging
+from bisect import bisect_left
 from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
@@ -798,14 +799,16 @@ def has_private_gdn_prefill(context, layer_name):
     )
 
 
-def _log_kvb_gdn_execution(layer, request_id, composed, carried=(), *, context):
+def _log_kvb_gdn_execution(layer, request_id, composed, carried=(), *, context, skipped_tokens=0):
     """Record actual reused tokens; emit no per-layer diagnostics."""
     stats = getattr(context, "kvb_reuse_stats", None)
     if stats is None:
         return
     composed_tokens = sum(last - first for first, last in composed)
     carried_tokens = sum(last - first for first, last in carried)
-    stats.setdefault("mamba", {}).setdefault(layer.prefix, {})[request_id] = composed_tokens + carried_tokens
+    stats.setdefault("mamba", {}).setdefault(layer.prefix, {})[request_id] = (
+        composed_tokens + carried_tokens + skipped_tokens
+    )
 
 
 def _log_kvb_gdn_plan(
@@ -978,15 +981,17 @@ def prepare_recompute_checkpoints(layer, metadata, context, state):
     return metadata
 
 
-def run_segmented_gdn(layer, hidden_states, output, context, dense_forward, packed_forward=None):
-    """Run original GDN kernels only on misses and compose all hit checkpoints."""
+def run_segmented_gdn(layer, hidden_states, output, context, dense_forward, packed_forward=None, *, selective=None):
+    """Run GDN kernels on retained rows and compose legacy hit checkpoints."""
     layer_hits = context.kvb_gdn_meta.get(layer.prefix, {})
-    if getattr(context, "kvb_gdn_cross_step_inputs", {}).get(layer.prefix) or any(
+    if selective is not None or getattr(context, "kvb_gdn_cross_step_inputs", {}).get(layer.prefix) or any(
         span["destination_start"] % span["block_size"]
         or span.get("checkpoint_start", span["destination_start"]) != span["destination_start"]
         for spans in layer_hits.values() for span in spans
     ) or has_private_gdn_prefill(context, layer.prefix) or getattr(context, "kvb_end_prefix_targets", {}):
-        return _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dense_forward, packed_forward)
+        return _run_gdn_with_block_offset_reuse(
+            layer, hidden_states, output, context, dense_forward, packed_forward, selective=selective,
+        )
     inputs = context.kvb_gdn_inputs
     original = context.attn_metadata
     base = original[layer.prefix]
@@ -1086,7 +1091,9 @@ def build_kvb_chain_layout(segments, checkpoints):
     return counts, layout, jump_outputs, capture_layout, width
 
 
-def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dense_forward, packed_forward=None):
+def _run_gdn_with_block_offset_reuse(
+    layer, hidden_states, output, context, dense_forward, packed_forward=None, *, selective=None,
+):
     """Use scratch state until a writable target checkpoint is reached."""
     original = context.attn_metadata
     previous_work = getattr(context, "kvb_gdn_work_cache", None)
@@ -1100,6 +1107,14 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
     cache_write_limits = getattr(context, "kvb_gdn_cache_write_limits", {})
     end_prefix_targets = getattr(context, "kvb_end_prefix_targets", {})
     resumed = getattr(context, "kvb_end_prefix_resumed", ())
+    skip_masks = selective["masks"] if selective is not None else {}
+    indices_cache = {}
+    if selective is not None:
+        cached_indices = selective.get("gdn_indices")
+        if cached_indices is None or cached_indices[0] is not skip_masks:
+            cached_indices = (skip_masks, indices_cache)
+            selective["gdn_indices"] = cached_indices
+        indices_cache = cached_indices[1]
 
     def capture(rid, end, recurrent_state, conv_state):
         if end == end_prefix_targets.get(rid):
@@ -1131,11 +1146,24 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 if cross_step_state is not None else start
             )
             compute_start = min(step_end, max(start, carry_end))
+            skip = skip_masks.get(index, ()) if is_prefill else ()
+            skipped = sum(skip)
+            compute_end = step_end
+            if skipped:
+                if (
+                    len(skip) != end - begin
+                    or not private
+                    or start + skip.index(True) < cache_write_limit
+                    or hits
+                    or cross_step_state is not None
+                ):
+                    raise ValueError("KVB GDN selective mask overlaps a shared checkpoint or an existing reuse span")
+                compute_end = max(start, cache_write_limit)
             composed = []
             carried = [(start, compute_start)] if compute_start > start else []
             # Validate the complete execution plan before modifying any cache.
             segments = list(iter_compute_and_reuse_segments(
-                compute_start, step_end - compute_start, block_size, hits, allow_ahead=True,
+                compute_start, compute_end - compute_start, block_size, hits, allow_ahead=True,
                 allow_unaligned_ahead=rid in resumed and private and cache_write_limit <= start,
                 merge_compute_from=cache_write_limit if is_prefill else None,
             ))
@@ -1353,17 +1381,54 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 if publish and destination not in protected_state_slot_ids:
                     write_checkpoint(destination, state_work[0], conv_work[0])
                     saved_continuation = True
+            if skipped:
+                # The retained suffix is one causal sequence. Its convolution
+                # and recurrent state advance only at computed token positions.
+                if index not in indices_cache:
+                    rows = [begin + i for i in range(compute_end - start, len(skip)) if not skip[i]]
+                    capture_at = None
+                    if end_prefix is not None and compute_end < end_prefix <= step_end:
+                        capture_at = bisect_left(rows, begin + end_prefix - start)
+                    indices_cache[index] = (
+                        torch.tensor(rows, dtype=torch.long, device=hidden_states.device), capture_at,
+                    )
+                indices, capture_at = indices_cache[index]
+                if capture_at == 0 and has_initial:
+                    capture(rid, end_prefix, state_work[0], conv_work[0])
+                length = indices.numel()
+                if length:
+                    packed = hidden_states.index_select(0, indices)
+                    packed_output = output.new_empty((length, *output.shape[1:]))
+                    bounds = (0, length)
+                    if capture_at is not None and 0 < capture_at < length:
+                        bounds = (0, capture_at, length)
+                    for first, last in zip(bounds, bounds[1:]):
+                        meta = copy(build_gdn_segment_metadata(
+                            base, context=context, start=compute_end + first, length=last - first,
+                            source=0 if has_initial else -1, destination=0, is_prefill=True,
+                            device=hidden_states.device, save_g=False,
+                            chunk_meta=get_kvb_gdn_segment_chunk_meta(
+                                context, last - first, g.shape[-1], hidden_states.device,
+                            ),
+                        ))
+                        meta.kvb_skip_checkpoint_capture = True
+                        context.attn_metadata = {layer.prefix: meta}
+                        dense_forward(packed[first:last], packed_output[first:last])
+                        has_initial = True
+                        if last == capture_at:
+                            capture(rid, end_prefix, state_work[0], conv_work[0])
+                    output.index_copy_(0, indices, packed_output)
             if private:
                 # Keep only the live endpoint for the next step/decode. An
                 # ahead composition remains solely in its continuation buffer
                 # until scheduled tokens catch up to that endpoint.
                 working_end = segments[-1][1] if segments else carry_end
-                if working_end == step_end:
+                if skipped or working_end == step_end:
                     write_checkpoint(table[(step_end - 1) // block_size], state_work[0], conv_work[0])
                     saved_continuation = True
             if cross_step_state is not None and saved_continuation:
                 cross_step_state["consumed_layer_names"].add(layer.prefix)
-            _log_kvb_gdn_execution(layer, rid, composed, carried, context=context)
+            _log_kvb_gdn_execution(layer, rid, composed, carried, context=context, skipped_tokens=skipped)
     finally:
         context.attn_metadata = original
         context.kvb_gdn_work_cache = previous_work
@@ -1443,8 +1508,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         output: torch.Tensor,
     ):
         context = get_forward_context()
+        selective = getattr(context, "kvb_selective", None)
+        if selective is not None and (
+            not selective["masks"] or selective["layers"].get(self.prefix, -1) < 4
+        ):
+            selective = None
         if (
-            getattr(context, "kvb_gdn_meta", {}).get(self.prefix)
+            selective is not None
+            or getattr(context, "kvb_gdn_meta", {}).get(self.prefix)
             or getattr(context, "kvb_gdn_cross_step_inputs", {}).get(self.prefix)
             or has_private_gdn_prefill(context, self.prefix)
         ):
@@ -1455,6 +1526,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 context,
                 lambda hidden, out: self._forward_dense(hidden, out, segmented=True),
                 packed_forward=None if self.gqa_interleaved_layout else self._forward_dense,
+                selective=selective,
             )
             # Save eligible requests after their computed checkpoints are ready.
             maybe_save_kv_layer_to_connector("", [])
@@ -1727,10 +1799,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = getattr(forward_context, "kvb_gdn_work_cache", None) or self.kv_cache
-        attn_metadata = prepare_end_prefix_checkpoint(
-            self, mixed_qkv, attn_metadata, forward_context, self_kv_cache,
-        )
-        attn_metadata = prepare_recompute_checkpoints(self, attn_metadata, forward_context, self_kv_cache[1])
+        if not getattr(attn_metadata, "kvb_skip_checkpoint_capture", False):
+            attn_metadata = prepare_end_prefix_checkpoint(
+                self, mixed_qkv, attn_metadata, forward_context, self_kv_cache,
+            )
+            attn_metadata = prepare_recompute_checkpoints(self, attn_metadata, forward_context, self_kv_cache[1])
         conv_state = self_kv_cache[0].transpose(-1, -2)
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens

@@ -21,6 +21,7 @@ from contextlib import contextmanager
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5DecoderLayer,
     Qwen3_5ForConditionalGeneration,
@@ -30,8 +31,47 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 
+def _kvb_active_rows(device: torch.device) -> torch.Tensor | None:
+    context = get_forward_context()
+    selective = getattr(context, "kvb_selective", None)
+    masks = selective["masks"] if selective is not None else None
+    if not masks:
+        return None
+
+    cached = selective.get("projection_rows")
+    if cached is not None and cached[0] is masks:
+        return cached[1]
+
+    starts = context.kvb_gdn_inputs["query_start_loc"]
+    rows = []
+    for request_index, (first, last) in enumerate(zip(starts, starts[1:])):
+        mask = masks.get(request_index)
+        if mask is None:
+            rows.extend(range(first, last))
+        else:
+            rows.extend(first + offset for offset, skip in enumerate(mask) if not skip)
+    active = None if len(rows) == starts[-1] else torch.tensor(rows, dtype=torch.long, device=device)
+    selective["projection_rows"] = (masks, active)
+    return active
+
+
+def _scatter_token_rows(values: torch.Tensor, indices: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    return values.new_zeros((num_tokens, *values.shape[1:])).index_copy_(0, indices, values)
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
-    def forward(self, positions: torch.Tensor, output: torch.Tensor, hidden_states: torch.Tensor):
+    def forward(
+        self,
+        positions: torch.Tensor,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *,
+        kvb_active_rows: torch.Tensor | None = None,
+    ):
+        num_tokens = hidden_states.shape[0]
+        if kvb_active_rows is not None:
+            hidden_states = hidden_states.index_select(0, kvb_active_rows)
+            positions = positions.index_select(-1, kvb_active_rows)
         qkv, _ = self.qkv_proj(hidden_states)
         if "qwen3_5" in self.config.model_type:
             cos_sin = self.rotary_emb.cos_sin_cache[positions]
@@ -70,13 +110,24 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
 
             q, k = self.rotary_emb(positions, q, k)
 
+        if kvb_active_rows is not None:
+            # Paged KV slots and causal positions refer to the full runner batch.
+            q = _scatter_token_rows(q, kvb_active_rows, num_tokens)
+            k = _scatter_token_rows(k, kvb_active_rows, num_tokens)
+            v = _scatter_token_rows(v, kvb_active_rows, num_tokens)
         attn_output = self.attn(q, k, v)
+        if kvb_active_rows is not None:
+            attn_output = attn_output.index_select(0, kvb_active_rows)
 
         if self.attn_output_gate:
             gate = torch.sigmoid(gate)
             attn_output = attn_output * gate
 
-        output[:], _ = self.o_proj(attn_output)
+        projected, _ = self.o_proj(attn_output)
+        if kvb_active_rows is None:
+            output.copy_(projected)
+        else:
+            output.zero_().index_copy_(0, kvb_active_rows, projected)
 
 
 class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
@@ -87,6 +138,9 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         positions: torch.Tensor = None,
         **kwargs: object,
     ):
+        # FA may publish a new mask for the next layer during this forward.
+        active_rows = _kvb_active_rows(hidden_states.device)
+        num_tokens = hidden_states.shape[0]
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -109,14 +163,21 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 output=self_attention_output,
             )
         elif self.layer_type == "full_attention":
+            attention_kwargs = {}
+            if active_rows is not None:
+                attention_kwargs["kvb_active_rows"] = active_rows
             self.self_attn(
                 hidden_states=hidden_states,
                 output=self_attention_output,
                 positions=positions,
+                **attention_kwargs,
             )
         else:
             raise ValueError("Invalid layer_type")
         hidden_states = self_attention_output
+        if active_rows is not None:
+            hidden_states = hidden_states.index_select(0, active_rows)
+            residual = residual.index_select(0, active_rows)
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
@@ -137,6 +198,9 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 )
                 hidden_states = hidden_states * (self.ffn_layer_scale.to(hidden_states.dtype) + 1)
 
+        if active_rows is not None:
+            hidden_states = _scatter_token_rows(hidden_states, active_rows, num_tokens)
+            residual = _scatter_token_rows(residual, active_rows, num_tokens)
         return hidden_states, residual
 
 
