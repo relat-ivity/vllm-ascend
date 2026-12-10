@@ -230,6 +230,8 @@ def chunk_gated_delta_rule(
     use_qk_l2norm_in_kernel: bool = False,
     return_intermediate_states: bool = False,
     state_dtype: torch.dtype | None = None,
+    *,
+    expected_num_tokens: int | None = None,
 ):
     r"""
     Args:
@@ -258,6 +260,8 @@ def chunk_gated_delta_rule(
         head_first (Optional[bool]):
             Whether the inputs are in the head-first format, which is not supported for variable-length inputs.
             Default: `False`.
+        expected_num_tokens (Optional[int]):
+            Host token count for a packed segment, used to validate the time axis.
 
     Returns:
         o (torch.Tensor):
@@ -307,7 +311,14 @@ def chunk_gated_delta_rule(
             stacklevel=2,
         )
         q, k, v, beta, g = map(lambda x: rearrange(x, "b h t ... -> b t h ..."), (q, k, v, beta, g))
-    if not head_first and q.shape[1] < q.shape[2]:
+    if expected_num_tokens is not None:
+        # Short packed segments can legitimately have fewer tokens than heads.
+        for name, tensor in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
+            if tensor.shape[1] != expected_num_tokens:
+                raise ValueError(
+                    f"GDN {name} must have {expected_num_tokens} tokens on axis 1, got shape {tuple(tensor.shape)}."
+                )
+    elif not head_first and q.shape[1] < q.shape[2]:
         warnings.warn(
             f"Input tensor shape suggests potential format mismatch: seq_len ({q.shape[1]}) < num_heads ({q.shape[2]}). "
             "This may indicate the inputs were passed in head-first format [B, H, T, ...] "

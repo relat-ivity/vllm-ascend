@@ -446,6 +446,11 @@ def _run_all_mode_non_spec_recurrent(
             use_qk_l2norm_in_kernel=True,
             return_intermediate_states=True,
             state_dtype=ssm_state.dtype,
+            expected_num_tokens=(
+                attn_metadata.num_actual_tokens
+                if getattr(attn_metadata, "kvb_segment_slots", None) is not None
+                else None
+            ),
         )
         _write_final_states(
             ssm_state,
@@ -594,6 +599,47 @@ def get_kvb_gdn_host_metadata(context, metadata):
     return host_metadata
 
 
+def _kvb_log_layer_name(name):
+    _, has_index, suffix = name.partition("layers.")
+    index = suffix.split(".", 1)[0]
+    return str(int(index) + 1) if has_index and index.isdecimal() else name
+
+
+def _log_kvb_recompute_summary(context):
+    request_ids = context.kvb_reuse_request_ids
+    if not request_ids or context.kvb_reuse_log_rank != 0 or not logger.isEnabledFor(logging.INFO):
+        return
+    inputs = context.kvb_gdn_inputs
+    stats = context.kvb_reuse_stats
+    for index, request_id in enumerate(inputs["request_ids"]):
+        if request_id not in request_ids:
+            continue
+        begin, end = inputs["query_start_loc"][index : index + 2]
+        position = inputs["positions"][index]
+        total = end - begin
+        if not total or position >= inputs["prompt_lengths"][index]:
+            continue
+        counts = []
+        for kind in ("fa", "mamba"):
+            counts.append(
+                ",".join(
+                    f"{_kvb_log_layer_name(layer)}:{total - rows[request_id]}/{rows[request_id]}"
+                    for layer, rows in stats.get(kind, {}).items()
+                    if request_id in rows
+                ) or "-"
+            )
+        selection = ",".join(
+            f"{_kvb_log_layer_name(layer)}:{candidates}/{scored}/{retained}"
+            for layer, (candidates, scored, retained) in context.kvb_selection_stats.get(request_id, {}).items()
+        )
+        logger.info(
+            "KVB RECOMPUTE request=%s step=[%d,%d) tokens=%d target_ratio=%s "
+            "fa(recomputed/skipped)=%s gdn(recomputed/skipped)=%s fa_selection(candidates/scored/retained)=%s",
+            request_id, position, position + total, total, context.kvb_selective_target_ratio,
+            *counts, selection or "-",
+        )
+
+
 @contextmanager
 def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *, allow_reuse=None):
     """Publish CPU request ordering before the connector starts loading."""
@@ -611,7 +657,8 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
     context.kvb_fp32_cache_checkpoint_slots = {}
     context.kvb_gdn_allow_reuse = enabled if allow_reuse is None else allow_reuse
     context.kvb_reuse_stats = {}
-    context.kvb_reuse_block_size = None
+    context.kvb_selection_stats = {}
+    context.kvb_selective_target_ratio = None
     context.kvb_reuse_log_rank = 0
     context.kvb_reuse_request_ids = None
     if enabled:
@@ -630,25 +677,8 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
                 if getattr(group_metadata, "is_all_mode", False):
                     get_kvb_gdn_host_metadata(context, group_metadata)
         yield
-        block_size = context.kvb_reuse_block_size
-        if enabled and block_size and context.kvb_reuse_log_rank == 0:
-            inputs = context.kvb_gdn_inputs
-            for index, request_id in enumerate(inputs["request_ids"]):
-                if context.kvb_reuse_request_ids is not None and request_id not in context.kvb_reuse_request_ids:
-                    continue
-                begin, end = inputs["query_start_loc"][index : index + 2]
-                if begin == end or inputs["positions"][index] >= inputs["prompt_lengths"][index]:
-                    continue
-                blocks = []
-                for kind in ("fa", "mamba"):
-                    counts = context.kvb_reuse_stats.get(kind, {}).values()
-                    # A layer/rank is not another reused copy of the same text.
-                    tokens = min((layer.get(request_id, 0) for layer in counts), default=0)
-                    blocks.append(tokens / block_size)
-                logger.info(
-                    "KVB REUSE request=%s fa_blocks=%g mamba_blocks=%g",
-                    request_id, *blocks,
-                )
+        if enabled:
+            _log_kvb_recompute_summary(context)
     finally:
         context.kvb_gdn_meta = {}
         context.kvb_gdn_inputs = None
@@ -663,6 +693,8 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
         context.kvb_end_prefix_positions_cache = None
         context.kvb_fp32_cache_checkpoint_slots = None
         context.kvb_reuse_stats = None
+        context.kvb_selection_stats = None
+        context.kvb_selective_target_ratio = None
         context.kvb_reuse_request_ids = None
 
 
@@ -720,7 +752,7 @@ def get_kvb_gdn_segment_chunk_meta(context, length, num_heads, device):
 
 def build_gdn_segment_metadata(
     base, *, start, length, source, destination, is_prefill, device, chunk_meta=None, save_g=True,
-    context=None, g_destination=None,
+    context=None, g_destination=None, prefill_block_slots=(),
 ):
     """Build single-sequence metadata for a contiguous computation.
 
@@ -732,14 +764,18 @@ def build_gdn_segment_metadata(
     device = torch.device(device)
     g_destination = destination if g_destination is None else g_destination
     cache = getattr(context, "kvb_gdn_segment_metadata", None)
-    key = (id(base), start, length, source, destination, is_prefill, device, id(chunk_meta), save_g, g_destination)
+    key = (
+        id(base), start, length, source, destination, is_prefill, device, id(chunk_meta),
+        save_g, g_destination, prefill_block_slots,
+    )
     if cache is not None and key in cache:
         return cache[key]
 
     # Upload the host values together. Keep the pinned buffer with the
     # metadata, and let all layers sharing this segment reuse the device views.
     host = torch.tensor(
-        [0, length, source, destination], dtype=torch.int32, device="cpu", pin_memory=device.type != "cpu",
+        [0, length, source, destination, *prefill_block_slots], dtype=torch.int32,
+        device="cpu", pin_memory=device.type != "cpu",
     )
     packed = host.to(device=device, non_blocking=True)
     meta = copy(base)
@@ -775,8 +811,19 @@ def build_gdn_segment_metadata(
     )
     indices = torch.arange(length if is_prefill and save_g else 0, device=device, dtype=torch.long)
     meta._ascend_g_prefill_token_indices = indices
-    slot_start = g_destination * base.mamba_block_size + start % base.mamba_block_size
-    meta._ascend_g_prefill_slot_mapping = slot_start + indices
+    block_size = base.mamba_block_size
+    if prefill_block_slots:
+        block_slots = packed[4:]
+        boundaries = torch.arange(block_size, length, block_size, device=device, dtype=torch.long)
+        meta.scatter_src_indices_tensor = boundaries // base.all_mode_chunk_size
+        meta.scatter_dst_slots_tensor = block_slots[:-1]
+        meta.conv_scatter_end_indices_tensor = boundaries
+        meta._ascend_g_prefill_slot_mapping = (
+            block_slots[indices // block_size].long() * block_size + indices % block_size
+        )
+    else:
+        slot_start = g_destination * block_size + start % block_size
+        meta._ascend_g_prefill_slot_mapping = slot_start + indices
     if cache is not None:
         cache[key] = meta
     return meta
@@ -802,7 +849,7 @@ def has_private_gdn_prefill(context, layer_name):
 def _log_kvb_gdn_execution(layer, request_id, composed, carried=(), *, context, skipped_tokens=0):
     """Record actual reused tokens; emit no per-layer diagnostics."""
     stats = getattr(context, "kvb_reuse_stats", None)
-    if stats is None:
+    if stats is None or getattr(context, "kvb_reuse_log_rank", 0) != 0:
         return
     composed_tokens = sum(last - first for first, last in composed)
     carried_tokens = sum(last - first for first, last in carried)
@@ -900,24 +947,31 @@ def prepare_end_prefix_checkpoint(layer, mixed_qkv, metadata, context, caches):
     if not targets or not getattr(metadata, "is_all_mode", False) or not metadata.num_prefills:
         return metadata
     num_sequences = metadata.num_decodes + metadata.num_prefills
-    span = getattr(metadata, "kvb_end_prefix_range", None)
-    if span is not None:
-        rid, start, length = span
-        rows = [(0, rid, start, 0, length, metadata.kvb_segment_slots[0])]
-    else:
-        inputs = getattr(context, "kvb_gdn_inputs", None)
-        if inputs is None:
+    packed_checkpoint = getattr(metadata, "kvb_packed_end_prefix", None)
+    if packed_checkpoint is not None:
+        rid, position = packed_checkpoint
+        if position is None:
             return metadata
-        _, sources, initialized = get_kvb_gdn_host_metadata(context, metadata)
-        rows = [
-            (index, rid, inputs["positions"][index],
-             *inputs["query_start_loc"][index:index + 2], sources[index] if initialized[index] else -1)
-            for index, rid in enumerate(inputs["request_ids"])
-            if metadata.num_decodes <= index < num_sequences
-        ]
-    selected = [(row, rid, target - start, begin, source)
-                for row, rid, start, begin, end, source in rows
-                if (target := targets.get(rid)) is not None and start < target <= start + end - begin]
+        selected = [(0, rid, position, 0, metadata.kvb_segment_slots[0])]
+    else:
+        span = getattr(metadata, "kvb_end_prefix_range", None)
+        if span is not None:
+            rid, start, length = span
+            rows = [(0, rid, start, 0, length, metadata.kvb_segment_slots[0])]
+        else:
+            inputs = getattr(context, "kvb_gdn_inputs", None)
+            if inputs is None:
+                return metadata
+            _, sources, initialized = get_kvb_gdn_host_metadata(context, metadata)
+            rows = [
+                (index, rid, inputs["positions"][index],
+                 *inputs["query_start_loc"][index:index + 2], sources[index] if initialized[index] else -1)
+                for index, rid in enumerate(inputs["request_ids"])
+                if metadata.num_decodes <= index < num_sequences
+            ]
+        selected = [(row, rid, target - start, begin, source)
+                    for row, rid, start, begin, end, source in rows
+                    if (target := targets.get(rid)) is not None and start < target <= start + end - begin]
     if not selected:
         return metadata
     conv, state, _ = caches
@@ -1107,7 +1161,7 @@ def _run_gdn_with_block_offset_reuse(
     cache_write_limits = getattr(context, "kvb_gdn_cache_write_limits", {})
     end_prefix_targets = getattr(context, "kvb_end_prefix_targets", {})
     resumed = getattr(context, "kvb_end_prefix_resumed", ())
-    skip_masks = selective["masks"] if selective is not None else {}
+    skip_masks = (selective["masks"] or {}) if selective is not None else {}
     indices_cache = {}
     if selective is not None:
         cached_indices = selective.get("gdn_indices")
@@ -1177,6 +1231,24 @@ def _run_gdn_with_block_offset_reuse(
                     bounds = [first, *sorted(p for p in split_at if hit is None and first < p < last), last]
                     split_segments.extend((a, b, hit) for a, b in zip(bounds, bounds[1:]))
                 segments = split_segments
+            # A writable dense prefix has the ordinary all-mode checkpoint
+            # layout. Compute it together instead of launching GDN per block.
+            prefix_slots = ()
+            prefix_end = min(compute_end, cache_write_limit) if private else compute_end
+            if (
+                selective is not None and is_prefill and not hits and cross_step_state is None
+                and prefix_end - start > block_size and start % block_size == prefix_end % block_size == 0
+                and state.dtype == torch.float32
+                and block_size % base.all_mode_chunk_size == 0 and block_size >= conv.shape[-2]
+            ):
+                slots = tuple(table[start // block_size : prefix_end // block_size])
+                if (
+                    len(slots) == (prefix_end - start) // block_size
+                    and all(0 < slot < state.shape[0] for slot in slots)
+                    and len(set(slots)) == len(slots) and source not in slots
+                ):
+                    prefix_slots = slots
+                    segments = [(start, prefix_end, None), *(span for span in segments if span[0] >= prefix_end)]
             if (
                 packed_forward is not None and is_prefill and private
                 and state.dtype == torch.float32 and needs_kvb_recompute_chain(segments, start)
@@ -1280,6 +1352,26 @@ def _run_gdn_with_block_offset_reuse(
                 capture(rid, step_end, final_state, final_conv)
                 _log_kvb_gdn_execution(layer, rid, [(hit_start, hit_end)], context=context)
                 continue
+            if prefix_slots:
+                segments.pop(0)
+                prefix_length = prefix_end - start
+                destination = prefix_slots[-1]
+                meta = build_gdn_segment_metadata(
+                    base, context=context, start=start, length=prefix_length,
+                    source=source, destination=destination, is_prefill=True, device=hidden_states.device,
+                    chunk_meta=get_kvb_gdn_segment_chunk_meta(
+                        context, prefix_length, g.shape[-1], hidden_states.device,
+                    ),
+                    prefill_block_slots=prefix_slots,
+                )
+                meta.kvb_end_prefix_range = (rid, start, prefix_length)
+                context.attn_metadata = {layer.prefix: meta}
+                context.kvb_gdn_work_cache = layer.kv_cache
+                dense_forward(hidden_states[begin : begin + prefix_length], output[begin : begin + prefix_length])
+                source = destination
+                if not segments and not skipped:
+                    _log_kvb_gdn_execution(layer, rid, (), context=context)
+                    continue
             conv_work = torch.empty_like(conv[:1])
             state_work = torch.empty_like(state[:1])
             has_initial = False
@@ -1397,26 +1489,20 @@ def _run_gdn_with_block_offset_reuse(
                     capture(rid, end_prefix, state_work[0], conv_work[0])
                 length = indices.numel()
                 if length:
+                    meta = copy(build_gdn_segment_metadata(
+                        base, context=context, start=compute_end, length=length,
+                        source=0 if has_initial else -1, destination=0, is_prefill=True,
+                        device=hidden_states.device, save_g=False,
+                        chunk_meta=get_kvb_gdn_segment_chunk_meta(context, length, g.shape[-1], hidden_states.device),
+                    ))
+                    interior = capture_at if capture_at is not None and 0 < capture_at < length else None
+                    meta.kvb_packed_end_prefix = (rid, interior)
+                    context.attn_metadata = {layer.prefix: meta}
                     packed = hidden_states.index_select(0, indices)
                     packed_output = output.new_empty((length, *output.shape[1:]))
-                    bounds = (0, length)
-                    if capture_at is not None and 0 < capture_at < length:
-                        bounds = (0, capture_at, length)
-                    for first, last in zip(bounds, bounds[1:]):
-                        meta = copy(build_gdn_segment_metadata(
-                            base, context=context, start=compute_end + first, length=last - first,
-                            source=0 if has_initial else -1, destination=0, is_prefill=True,
-                            device=hidden_states.device, save_g=False,
-                            chunk_meta=get_kvb_gdn_segment_chunk_meta(
-                                context, last - first, g.shape[-1], hidden_states.device,
-                            ),
-                        ))
-                        meta.kvb_skip_checkpoint_capture = True
-                        context.attn_metadata = {layer.prefix: meta}
-                        dense_forward(packed[first:last], packed_output[first:last])
-                        has_initial = True
-                        if last == capture_at:
-                            capture(rid, end_prefix, state_work[0], conv_work[0])
+                    dense_forward(packed, packed_output)
+                    if capture_at == length:
+                        capture(rid, end_prefix, state_work[0], conv_work[0])
                     output.index_copy_(0, indices, packed_output)
             if private:
                 # Keep only the live endpoint for the next step/decode. An
@@ -1509,9 +1595,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     ):
         context = get_forward_context()
         selective = getattr(context, "kvb_selective", None)
-        if selective is not None and (
-            not selective["masks"] or selective["layers"].get(self.prefix, -1) < 4
-        ):
+        if selective is not None and self.prefix not in selective["layers"]:
             selective = None
         if (
             selective is not None
@@ -1799,10 +1883,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = getattr(forward_context, "kvb_gdn_work_cache", None) or self.kv_cache
-        if not getattr(attn_metadata, "kvb_skip_checkpoint_capture", False):
-            attn_metadata = prepare_end_prefix_checkpoint(
-                self, mixed_qkv, attn_metadata, forward_context, self_kv_cache,
-            )
+        attn_metadata = prepare_end_prefix_checkpoint(
+            self, mixed_qkv, attn_metadata, forward_context, self_kv_cache,
+        )
+        if getattr(attn_metadata, "kvb_packed_end_prefix", None) is None:
             attn_metadata = prepare_recompute_checkpoints(self, attn_metadata, forward_context, self_kv_cache[1])
         conv_state = self_kv_cache[0].transpose(-1, -2)
         ssm_state = self_kv_cache[1]

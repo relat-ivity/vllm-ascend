@@ -30,7 +30,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionBackend,
@@ -77,10 +76,6 @@ from vllm_ascend.worker.kvcomp_utils import KVCompMetaData
 SWA_INT_MAX = 2147483647
 KVB_FA_MAX_BATCH_SIZE = 65_536
 
-# Inherit vLLM handlers (and UCM capture); vllm_ascend is a separate root.
-logger = init_logger("vllm.kvb.fa")
-
-
 def supports_kvb_fa_reuse(impl, metadata):
     """Only the eager, causal, unquantized paged FA path consumes KVB plans."""
     return (
@@ -126,17 +121,39 @@ def _kvb_fa_candidate_scores(spans, offsets, begin, position, key, value):
             continue
         dst = indices[first:last] + begin
         src = indices[first:last] - span_offset
-        delta_key = key.index_select(0, dst).float() - span_key.index_select(0, src).float()
-        delta_value = value.index_select(0, dst).float() - span_value.index_select(0, src).float()
-        scores[first:last] = delta_key.flatten(1).abs().sum(1) + delta_value.flatten(1).abs().sum(1)
+        delta = key.index_select(0, dst).float()
+        delta.sub_(span_key.index_select(0, src).float()).abs_()
+        key_score = delta.flatten(1).sum(1)
+        del delta
+        delta = value.index_select(0, dst).float()
+        delta.sub_(span_value.index_select(0, src).float()).abs_()
+        scores[first:last] = key_score + delta.flatten(1).sum(1)
         covered[first:last] = [True] * (last - first)
     if not all(covered):
         raise ValueError("KVB FA score candidates lack historical K/V")
     return scores
 
 
+@dataclass
+class _KVBFASelection:
+    masks: dict[int, list[bool]]
+    updates: list[tuple[list[bool], list[int], int]]
+    indices: torch.Tensor | None = None
+    copy_done: "torch.npu.Event | None" = None
+
+    def finish(self) -> dict[int, list[bool]]:
+        if self.copy_done is not None:
+            self.copy_done.synchronize()
+        if self.indices is not None:
+            selections = iter(self.indices.tolist())
+            for mask, active, keep in self.updates:
+                for _ in range(keep):
+                    mask[active[next(selections)]] = False
+        return self.masks
+
+
 def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
-    """Score each FA layer's active candidates before merging in cached K/V."""
+    """Score fresh K/V and stage the next mask without blocking this FA launch."""
     context = get_forward_context()
     inputs = getattr(context, "kvb_gdn_inputs", None)
     selective = getattr(context, "kvb_selective", None)
@@ -149,8 +166,11 @@ def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
     payload = selective["payload"].get(layer_name, {})
     starts = inputs["query_start_loc"]
     candidates = selective["candidates"]
+    selection_stats = (
+        getattr(context, "kvb_selection_stats", None) if getattr(context, "kvb_reuse_log_rank", 0) == 0 else None
+    )
     _validate_kvb_fa_inputs(impl, query, key, value, metadata, inputs)
-    scores, requests = [], []
+    scores, updates = [], []
     for index, request_id in enumerate(inputs["request_ids"]):
         if index not in candidates:
             continue
@@ -163,9 +183,6 @@ def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
         if len(current) != len(eligible):
             raise ValueError("KVB FA skip mask does not match score candidates")
         active = [offset for offset, (can_reuse, skip) in enumerate(zip(eligible, current)) if can_reuse and not skip]
-        if not active:
-            continue
-        scores.append(_kvb_fa_candidate_scores(payload.get(request_id, ()), active, begin, position, key, value))
         eligible_count = sum(eligible)
         keep = len(active)
         if ratio is not None:
@@ -173,48 +190,47 @@ def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
             # round up to 15. A positive budget always keeps at least one.
             target = max(int(ratio > 0), ceil(nextafter(eligible_count * ratio, 0.0)))
             keep = min(keep, target)
-        if getattr(context, "kvb_reuse_log_rank", 0) == 0:
-            logger.debug(
-                "KVB SELECTIVE FA layer=%s request=%s candidates=%d scored=%d retained=%d",
-                layer_name,
-                request_id,
-                eligible_count,
-                len(active),
-                keep,
-            )
-        requests.append((index, active, keep))
+        if selection_stats is not None:
+            selection_stats.setdefault(request_id, {})[layer_name] = (eligible_count, len(active), keep)
+        if not active:
+            continue
+        local_scores = _kvb_fa_candidate_scores(payload.get(request_id, ()), active, begin, position, key, value)
+        if keep == len(active):
+            continue
+        if masks is previous:
+            masks = previous.copy()
+        mask = list(current)
+        for row in active:
+            mask[row] = True
+        masks[index] = mask
+        if keep:
+            scores.append(local_scores)
+            updates.append((mask, active, keep))
 
-    if not requests:
-        return masks
+    if not updates:
+        return _KVBFASelection(masks, updates)
     # Candidate admission and ordering are shared by all TP ranks. Reduce the
-    # sharded K/V difference before ranking tokens.
-    all_scores = torch.cat(scores)
+    # sharded scores only for requests that need to select a smaller subset.
+    all_scores = scores[0] if len(scores) == 1 else torch.cat(scores)
     if get_tensor_model_parallel_world_size() > 1:
         all_scores = tensor_model_parallel_all_reduce(all_scores)
-    selected, updates = [], []
-    offset = 0
-    for index, active, keep in requests:
-        count = len(active)
-        if keep < count:
-            if masks is previous:
-                masks = previous.copy()
-            mask = list(masks.get(index, [False] * len(candidates[index])))
-            for row in active:
-                mask[row] = True
-            masks[index] = mask
-            if keep:
-                # The input order is ascending absolute position for ties.
-                request_scores = all_scores[offset : offset + count]
-                selected.append(torch.argsort(request_scores, descending=True, stable=True)[:keep])
-                updates.append((mask, active, keep))
-        offset += count
-
-    if selected:
-        selections = iter(torch.cat(selected).tolist())
-        for mask, active, keep in updates:
-            for _ in range(keep):
-                mask[active[next(selections)]] = False
-    return masks
+    request_scores = all_scores.split([len(active) for _, active, _ in updates])
+    # The input order is ascending absolute position for ties.
+    selected = [
+        torch.argsort(diff, descending=True, stable=True)[:keep]
+        for diff, (_, _, keep) in zip(request_scores, updates)
+    ]
+    indices = selected[0] if len(selected) == 1 else torch.cat(selected)
+    copy_done = None
+    if indices.device.type == "npu":
+        indices_cpu = torch.empty_like(indices, device="cpu", pin_memory=True)
+        indices_cpu.copy_(indices, non_blocking=True)
+        # Record before launching attention so finishing the copy need not
+        # wait for the attention kernels that follow it on the same stream.
+        copy_done = torch.npu.Event()
+        copy_done.record()
+        indices = indices_cpu
+    return _KVBFASelection(masks, updates, indices, copy_done)
 
 
 def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
@@ -280,18 +296,15 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
         prompt_length = inputs["prompt_lengths"][index]
         if any(hit and position + offset >= prompt_length - 1 for offset, hit in enumerate(mask)):
             raise ValueError("KVB FA cannot skip the final logits token or decode tokens")
-        computed, skipped, merged = [], [], []
-        for bits, hits, misses in ((mask, skipped, computed), (covered, merged, None)):
-            cursor = 0
-            while cursor < count:
-                stop = cursor + 1
-                while stop < count and bool(bits[stop]) == bool(bits[cursor]):
-                    stop += 1
-                if bits[cursor]:
-                    hits.append((position + cursor, position + stop))
-                elif misses is not None:
-                    misses.append((position + cursor, position + stop))
-                cursor = stop
+        computed, skipped = [], []
+        cursor = 0
+        while cursor < count:
+            stop = cursor + 1
+            while stop < count and bool(mask[stop]) == bool(mask[cursor]):
+                stop += 1
+            runs = skipped if mask[cursor] else computed
+            runs.append((position + cursor, position + stop))
+            cursor = stop
         plan.append(
             {
                 "request_id": rid,
@@ -301,36 +314,25 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
                 "count": count,
                 "computed": computed,
                 "skipped": skipped,
-                "merged": merged,
             }
         )
     return key, value, plan
 
 
-def _log_kvb_fa_reuse(layer_name, plan):
-    """Record actual merged K/V tokens for the single forward summary."""
-    stats = getattr(get_forward_context(), "kvb_reuse_stats", None)
-    if stats is None:
-        return
-    counts = stats.setdefault("fa", {}).setdefault(layer_name, {})
-    for request in plan:
-        counts[request["request_id"]] = sum(
-            last - first for first, last in request["merged"]
-        )
-
-
-def _log_kvb_fa_execution(layer_name, query_tokens, attn_metadata):
-    """An ordinary FA forward did not consume historical K/V."""
+def _record_kvb_fa_execution(layer_name, plan):
+    """Record skipped queries per request for the forward summary."""
     context = get_forward_context()
     inputs = getattr(context, "kvb_gdn_inputs", None)
     stats = getattr(context, "kvb_reuse_stats", None)
-    if inputs is None or stats is None:
+    if inputs is None or stats is None or getattr(context, "kvb_reuse_log_rank", 0) != 0:
         return
-    query_ends = attn_metadata.actual_seq_lengths_q
-    query_tokens = min(query_tokens, query_ends[-1])
-    if list(query_ends) != inputs["query_start_loc"][1:] or query_tokens != inputs["query_start_loc"][-1]:
-        return
-    stats.setdefault("fa", {})[layer_name] = dict.fromkeys(inputs["request_ids"], 0)
+    if plan is None:
+        counts = dict.fromkeys(inputs["request_ids"], 0)
+    else:
+        counts = {
+            request["request_id"]: sum(last - first for first, last in request["skipped"]) for request in plan
+        }
+    stats.setdefault("fa", {})[layer_name] = counts
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
@@ -1446,9 +1448,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ):
                 self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
 
-        plan = next_masks = None
+        plan = selection = None
         if key is not None and value is not None:
-            next_masks = _next_kvb_fa_masks(self, layer.layer_name, query, key, value, attn_metadata)
+            selection = _next_kvb_fa_masks(self, layer.layer_name, query, key, value, attn_metadata)
             key, value, plan = _prepare_kvb_fa_inputs(self, layer.layer_name, query, key, value, attn_metadata)
         output_padded = None
         if key is not None and value is not None:
@@ -1457,8 +1459,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 query, key, value, kv_cache, attn_metadata, output
             )
         if plan is not None:
-            self._forward_kvb_fa(query, attn_metadata, output, plan, selective=next_masks is not None)
-            _log_kvb_fa_reuse(layer.layer_name, plan)
+            self._forward_kvb_fa(query, attn_metadata, output, plan, selective=selection is not None)
         # pooling model branch
         elif attn_metadata.model_runner_type == "pooling" and not attn_metadata.causal:
             attn_output = self._forward_encoder_attention(query, key, value, attn_metadata, output)
@@ -1468,9 +1469,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 query, key, value, kv_cache, attn_metadata, output if output_padded is None else output_padded
             )
             output[:num_tokens] = attn_output[:num_tokens]
-            _log_kvb_fa_execution(layer.layer_name, num_tokens, attn_metadata)
-        if next_masks is not None:
-            get_forward_context().kvb_selective["masks"] = next_masks
+        _record_kvb_fa_execution(layer.layer_name, plan)
+        if selection is not None:
+            get_forward_context().kvb_selective["masks"] = selection.finish()
         return output
 
 
