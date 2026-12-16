@@ -686,8 +686,11 @@ def iter_compute_and_reuse_segments(
             and 0 < last - end < block_size
         )
         checkpoint_start = hit.get("checkpoint_start", first)
+        reuse_size = hit.get("reuse_block_size", block_size)
         if (first < cursor or first >= end or (last > end and not ahead)
-                or not 0 <= first - checkpoint_start < block_size or (last - checkpoint_start) % block_size):
+                or reuse_size <= 0 or block_size % reuse_size
+                or not 0 <= first - checkpoint_start < reuse_size or (last - checkpoint_start) % reuse_size
+                or (reuse_size < block_size and last - checkpoint_start != reuse_size)):
             raise ValueError("KVB spans must be disjoint, in-range complete source blocks")
         while cursor < first:
             merge = merge_compute_from is not None and cursor >= merge_compute_from
@@ -935,14 +938,16 @@ def prepare_end_prefix_checkpoint(layer, mixed_qkv, metadata, context, caches):
     return metadata
 
 
-def prepare_recompute_checkpoints(layer, metadata, context, state):
+def prepare_recompute_checkpoints(layer, metadata, context, state, mixed_qkv=None, conv=None):
     targets = getattr(context, "kvb_recompute_targets", {})
     if not targets or not getattr(metadata, "is_all_mode", False) or not metadata.num_prefills:
         return metadata
     tiles, captures = [], []
+    logical = getattr(context, "kvb_reuse_block_size", None)
+    histories = {}
     span = getattr(metadata, "kvb_end_prefix_range", None)
     if span is not None:
-        rows = (span,)
+        rows = ((0, *span, 0),)
     else:
         inputs = context.kvb_gdn_inputs
         starts = inputs["query_start_loc"]
@@ -950,16 +955,28 @@ def prepare_recompute_checkpoints(layer, metadata, context, state):
         decode_tiles = sum(triton.cdiv(starts[i + 1] - starts[i], 64) for i in range(metadata.num_decodes))
         tiles.extend([(-1, -1)] * decode_tiles)
         rows = (
-            (rid, inputs["positions"][i], starts[i + 1] - starts[i])
+            (i, rid, inputs["positions"][i], starts[i + 1] - starts[i], starts[i])
             for i, rid in enumerate(inputs["request_ids"])
             if metadata.num_decodes <= i < metadata.num_decodes + metadata.num_prefills
         )
-    for rid, start, length in rows:
+    for row, rid, start, length, begin in rows:
         first_tile = len(tiles)
         tiles.extend([(-1, -1)] * triton.cdiv(length, 64))
         for cut in targets.get(rid, ()):
             if start < cut <= start + length:
                 position = cut - start
+                if logical and cut % logical == 0:
+                    # Conv and SSM must describe the same endpoint. Capture
+                    # pre-convolution input before the live cache is updated.
+                    initial = conv[0]  # Only the shape and dtype are needed for a full window.
+                    if position < initial.shape[-2]:
+                        if span is not None:
+                            source = metadata.kvb_segment_slots[0]
+                        else:
+                            _, sources, initialized = get_kvb_gdn_host_metadata(context, metadata)
+                            source = sources[row] if initialized[row] else -1
+                        initial = conv[source] if source >= 0 else torch.zeros_like(conv[0])
+                    histories[rid, cut] = end_prefix_conv_snapshot(mixed_qkv[begin:], initial, position)
                 tiles[first_tile + (position - 1) // 64] = position, len(captures)
                 captures.append((rid, cut))
     if not captures:
@@ -971,7 +988,10 @@ def prepare_recompute_checkpoints(layer, metadata, context, state):
     snapshots = state.new_empty((len(captures), *shape), dtype=torch.float32)
     for index, (rid, cut) in enumerate(captures):
         snapshot = snapshots[index].transpose(-1, -2) if transpose else snapshots[index]
-        context.kvb_recompute_states.setdefault(rid, {}).setdefault(cut, {})[layer.prefix] = snapshot
+        history = histories.get((rid, cut))
+        context.kvb_recompute_states.setdefault(rid, {}).setdefault(cut, {})[layer.prefix] = (
+            snapshot if history is None else (snapshot, history)
+        )
     metadata = copy(metadata)
     layout = end_prefix_positions(context, [value for tile in tiles for value in tile], state.device).view(-1, 2)
     metadata.kvb_recompute_checkpoints = layout, snapshots
@@ -1184,7 +1204,10 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                     cursor += length
                 for cut in cuts:
                     if cut in snapshots:
-                        context.kvb_recompute_states.setdefault(rid, {}).setdefault(cut, {})[layer.prefix] = snapshots[cut][0]
+                        logical = getattr(context, "kvb_reuse_block_size", None)
+                        context.kvb_recompute_states.setdefault(rid, {}).setdefault(cut, {})[layer.prefix] = (
+                            snapshots[cut] if logical and cut % logical == 0 else snapshots[cut][0]
+                        )
                 if end_prefix in snapshots:
                     capture(rid, end_prefix, *snapshots[end_prefix])
                 elif initial is not None:
@@ -1730,7 +1753,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         attn_metadata = prepare_end_prefix_checkpoint(
             self, mixed_qkv, attn_metadata, forward_context, self_kv_cache,
         )
-        attn_metadata = prepare_recompute_checkpoints(self, attn_metadata, forward_context, self_kv_cache[1])
+        attn_metadata = prepare_recompute_checkpoints(
+            self, attn_metadata, forward_context, self_kv_cache[1], mixed_qkv, self_kv_cache[0],
+        )
         conv_state = self_kv_cache[0].transpose(-1, -2)
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
