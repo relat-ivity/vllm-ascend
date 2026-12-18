@@ -609,6 +609,7 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
     context.kvb_end_prefix_positions_cache = {}
     context.kvb_fp32_cache_checkpoint_slots = {}
     context.kvb_gdn_allow_reuse = enabled if allow_reuse is None else allow_reuse
+    context.kvb_beta_correction = False
     context.kvb_reuse_stats = {}
     context.kvb_reuse_block_size = None
     context.kvb_reuse_log_rank = 0
@@ -650,6 +651,7 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
                 )
     finally:
         context.kvb_gdn_meta = {}
+        context.kvb_beta_correction = False
         context.kvb_gdn_inputs = None
         context.kvb_gdn_cross_step_inputs = {}
         context.kvb_gdn_host_metadata = None
@@ -663,6 +665,17 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
         context.kvb_fp32_cache_checkpoint_slots = None
         context.kvb_reuse_stats = None
         context.kvb_reuse_request_ids = None
+
+
+def kvb_sidecar_log_decay(g: torch.Tensor, beta: torch.Tensor, head_k_dim: int) -> torch.Tensor:
+    """Approximate the delta update with E[k k^T] = I / head_k_dim for normalized keys.
+
+    Only the KVB sidecar gets this FP32 correction. The recurrent kernel still
+    needs the original g and sigmoid beta, including for the recomputed heads.
+    """
+    if g.shape != beta.shape or head_k_dim <= 0:
+        raise ValueError("KVB beta correction requires matching gates and a positive key head dimension")
+    return g.float() + torch.log1p(-beta.float() / head_k_dim)
 
 
 def compose_reused_gdn_states(clean, log_decay, initial):
@@ -1189,8 +1202,8 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 })
                 checkpoint_indices = {position: i for i, position in enumerate(capture_positions)}
                 initial = None if cross_step_state is None else cross_step_state["layers"][layer.prefix]
-                final_state, final_conv, snapshots, raw_g = packed_forward(
-                    packed, packed_output, kvb_chain=(segments, source, initial, checkpoint_indices),
+                final_state, final_conv, snapshots, sidecar_g = packed_forward(
+                    packed, packed_output, kvb_chain=(segments, source, initial, checkpoint_indices, bool(publish)),
                 )
                 cursor = 0
                 for first, last in computed:
@@ -1199,7 +1212,7 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                     if last in publish:
                         write_checkpoint(publish[last], *snapshots[last])
                         g[publish[last], first % block_size : (last - 1) % block_size + 1].copy_(
-                            raw_g[cursor : cursor + length]
+                            sidecar_g[cursor : cursor + length]
                         )
                     cursor += length
                 for cut in cuts:
@@ -1437,17 +1450,21 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         g: torch.Tensor,
         token_indices: torch.Tensor,
         slot_mapping: torch.Tensor,
+        *,
+        beta: torch.Tensor | None = None,
     ) -> None:
-        """Write scheduler-prefill g values into the third Mamba state."""
+        """Write per-token log decay for scheduler-prefill rows only."""
         if len(self.kv_cache) != 3:
             raise RuntimeError(
                 "Qwen3.5 g KV cache expects exactly three Mamba states."
             )
 
         g_cache = self.kv_cache[2]
-        g_prefill = g.squeeze(0).index_select(
-            0, token_indices.to(dtype=torch.long)
-        )
+        indices = token_indices.to(dtype=torch.long)
+        g_prefill = g.squeeze(0).index_select(0, indices)
+        if beta is not None:
+            beta_prefill = beta.squeeze(0).index_select(0, indices)
+            g_prefill = kvb_sidecar_log_decay(g_prefill, beta_prefill, self.head_k_dim)
         slots = slot_mapping.to(dtype=torch.long)
 
         block_size = g_cache.shape[1]
@@ -1565,7 +1582,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if kvb_pair is not None:
             return final_state, final_conv
 
-    def _forward_kvb_chain(self, mixed_qkv, b, a, segments, source, initial, checkpoints):
+    def _forward_kvb_chain(self, mixed_qkv, b, a, segments, source, initial, checkpoints, save_g):
         context = get_forward_context()
         conv, state, _ = self.kv_cache
         counts, layout, jump_outputs, capture_layout, width = build_kvb_chain_layout(segments, checkpoints)
@@ -1636,7 +1653,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         final_conv = conv_work[-1] if segments[-1][2] is None else conv_history
         if segments[-1][1] in captured:
             captured[segments[-1][1]] = (final_state[0], final_conv)
-        return result.squeeze(0), (final_state[0], final_conv, captured, raw_g.squeeze(0))
+        sidecar_g = raw_g
+        if save_g and getattr(context, "kvb_beta_correction", False):
+            sidecar_g = kvb_sidecar_log_decay(raw_g, beta, self.head_k_dim)
+        return result.squeeze(0), (final_state[0], final_conv, captured, sidecar_g.squeeze(0))
 
     def _forward_kvb_pair(self, mixed_qkv, b, a, lengths, source, hits, *, checkpoint=None):
         """Batch two private misses around a contiguous run of hits."""
@@ -1866,7 +1886,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # Decode-only / graph-capture metadata carries no prefill indices.
                 if token_indices is not None and token_indices.numel() > 0:
                     assert slot_mapping is not None
-                    self._save_prefill_g(g, token_indices, slot_mapping)
+                    self._save_prefill_g(
+                        g, token_indices, slot_mapping,
+                        beta=beta if getattr(forward_context, "kvb_beta_correction", False) else None,
+                    )
 
             if spec_sequence_masks is not None:
                 if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
@@ -1979,7 +2002,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     # Decode-only / graph-capture metadata carries no prefill indices.
                     if token_indices is not None and token_indices.numel() > 0:
                         assert slot_mapping is not None
-                        self._save_prefill_g(g, token_indices, slot_mapping)
+                        self._save_prefill_g(
+                            g, token_indices, slot_mapping,
+                            beta=beta if getattr(forward_context, "kvb_beta_correction", False) else None,
+                        )
 
                 if spec_sequence_masks is not None:
                     if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
