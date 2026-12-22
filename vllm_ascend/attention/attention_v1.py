@@ -185,7 +185,9 @@ def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
         begin, end = starts[index : index + 2]
         if len(eligible) != end - begin or metadata.seq_lens_list[index] != position + len(eligible):
             raise ValueError("KVB FA score candidates do not match absolute query positions")
-        current = masks.get(index, [False] * len(eligible))
+        current = masks.get(index)
+        if current is None:
+            current = [False] * len(eligible)
         if len(current) != len(eligible):
             raise ValueError("KVB FA skip mask does not match score candidates")
         active = [offset for offset, (can_reuse, skip) in enumerate(zip(eligible, current)) if can_reuse and not skip]
@@ -195,10 +197,10 @@ def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
             if selection_stats is not None:
                 selection_stats.setdefault(request_id, {})[layer_name] = (sum(eligible), 0, 0)
             continue
-        local_scores = _kvb_fa_candidate_scores(payload.get(request_id, ()), active, begin, position, key, value)
         boundaries = selective.get("ends", {}).get(index, ())
         left = first = retained = 0
         mask = None
+        to_score = []
         for right in (*boundaries, len(eligible)):
             stop = bisect_left(active, right, lo=first)
             keep = stop - first
@@ -216,11 +218,15 @@ def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
                 for row in group:
                     mask[row] = True
                 if keep:
-                    scores.append(local_scores[first:stop])
+                    to_score.extend(group)
                     updates.append((mask, group, keep))
             left, first = right, stop
+        # Preserve absolute order within every shrinking END interval. Other
+        # intervals need neither a historical K/V gather nor a TP reduction.
+        if to_score:
+            scores.append(_kvb_fa_candidate_scores(payload.get(request_id, ()), to_score, begin, position, key, value))
         if selection_stats is not None:
-            selection_stats.setdefault(request_id, {})[layer_name] = (sum(eligible), len(active), retained)
+            selection_stats.setdefault(request_id, {})[layer_name] = (sum(eligible), len(to_score), retained)
 
     if not updates:
         return _KVBFASelection(masks, updates)
@@ -277,7 +283,9 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
         count = end - begin
         if metadata.seq_lens_list[index] != position + count:
             raise ValueError("KVB FA KV length does not match absolute query positions")
-        mask = list(masks.get(index, [False] * count))
+        mask = masks.get(index)
+        if mask is None:
+            mask = [False] * count
         if len(mask) != count:
             raise ValueError("KVB FA skip mask does not match query length")
         covered = [False] * count
@@ -1334,7 +1342,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 attn_metadata.reshape_cache_event.record()
         return query, key, value, output
 
-    def _forward_kvb_fa(self, query, metadata, output, plan, *, selective=False):
+    def _forward_kvb_fa(self, query, metadata, output, plan, *, selective=False, profile=None):
         """Each miss interval is a suffix of its own causal KV prefix."""
         destinations, rows, query_offsets, kv_lengths = [], [], [0], []
         for request in plan:
@@ -1366,6 +1374,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     blocks = 0
                 blocks += required_blocks
         batch_cuts.append(len(rows))
+        if profile:
+            profile.fia_calls += len(batch_cuts) - 1
+            profile.fia_rows += len(rows)
         row_indices = _kvb_indices(rows, metadata.block_tables.device)
         for first_row, last_row in zip(batch_cuts, batch_cuts[1:]):
             first_query, last_query = query_offsets[first_row], query_offsets[last_row]
@@ -1463,9 +1474,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ):
                 self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
 
-        plan = selection = None
+        plan = selection = profile = None
         if key is not None and value is not None:
+            profile = getattr(get_forward_context(), "kvb_profile", None)
+            if profile:
+                profile.mark()
             selection = _next_kvb_fa_masks(self, layer.layer_name, query, key, value, attn_metadata)
+            if profile:
+                profile.mark("fa_select")
             key, value, plan = _prepare_kvb_fa_inputs(self, layer.layer_name, query, key, value, attn_metadata)
         output_padded = None
         if key is not None and value is not None:
@@ -1473,8 +1489,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
             query, key, value, output_padded = self.reshape_and_cache(
                 query, key, value, kv_cache, attn_metadata, output
             )
+        if profile:
+            profile.mark("fa_merge_cache")
         if plan is not None:
-            self._forward_kvb_fa(query, attn_metadata, output, plan, selective=selection is not None)
+            self._forward_kvb_fa(query, attn_metadata, output, plan, selective=selection is not None, profile=profile)
         # pooling model branch
         elif attn_metadata.model_runner_type == "pooling" and not attn_metadata.causal:
             attn_output = self._forward_encoder_attention(query, key, value, attn_metadata, output)
@@ -1484,6 +1502,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 query, key, value, kv_cache, attn_metadata, output if output_padded is None else output_padded
             )
             output[:num_tokens] = attn_output[:num_tokens]
+        if profile:
+            profile.mark("fa_kvb" if plan is not None else "fa_dense")
         _record_kvb_fa_execution(layer.layer_name, plan)
         if selection is not None:
             get_forward_context().kvb_selective["masks"] = selection.finish()
