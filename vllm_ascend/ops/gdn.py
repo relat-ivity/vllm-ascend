@@ -602,7 +602,7 @@ def _kvb_log_layer_name(name):
 
 def _log_kvb_recompute_summary(context):
     request_ids = context.kvb_reuse_request_ids
-    if not request_ids or context.kvb_reuse_log_rank != 0 or not logger.isEnabledFor(logging.INFO):
+    if not request_ids or context.kvb_reuse_log_rank != 0 or not logger.isEnabledFor(logging.DEBUG):
         return
     inputs = context.kvb_gdn_inputs
     stats = context.kvb_reuse_stats
@@ -632,7 +632,7 @@ def _log_kvb_recompute_summary(context):
             f"{_kvb_log_layer_name(layer)}:{candidates}/{scored}/{retained}"
             for layer, (candidates, scored, retained) in context.kvb_selection_stats.get(request_id, {}).items()
         )
-        logger.info(
+        logger.debug(
             "KVB RECOMPUTE request=%s step=[%d,%d) tokens=%d target_ratio=%s "
             "fa(recomputed/skipped)=%s gdn(recomputed/skipped)=%s fa_selection(candidates/scored/retained)=%s%s",
             request_id, position, position + total, total, context.kvb_selective_target_ratio,
@@ -682,27 +682,8 @@ def kvb_forward_input_context(context, input_batch, query_start_loc, enabled, *,
                 if getattr(group_metadata, "is_all_mode", False):
                     get_kvb_gdn_host_metadata(context, group_metadata)
         yield
-        if enabled and context.kvb_selective_target_ratio is not None:
+        if enabled and context.kvb_reuse_block_size:
             _log_kvb_recompute_summary(context)
-        block_size = context.kvb_reuse_block_size
-        if enabled and block_size and context.kvb_selective_target_ratio is None and context.kvb_reuse_log_rank == 0:
-            inputs = context.kvb_gdn_inputs
-            for index, request_id in enumerate(inputs["request_ids"]):
-                if context.kvb_reuse_request_ids is not None and request_id not in context.kvb_reuse_request_ids:
-                    continue
-                begin, end = inputs["query_start_loc"][index : index + 2]
-                if begin == end or inputs["positions"][index] >= inputs["prompt_lengths"][index]:
-                    continue
-                blocks = []
-                for kind in ("fa", "mamba"):
-                    counts = context.kvb_reuse_stats.get(kind, {}).values()
-                    # A layer/rank is not another reused copy of the same text.
-                    tokens = min((layer.get(request_id, 0) for layer in counts), default=0)
-                    blocks.append(tokens / block_size)
-                logger.info(
-                    "KVB REUSE request=%s fa_blocks=%g mamba_blocks=%g",
-                    request_id, *blocks,
-                )
     finally:
         context.kvb_gdn_meta = {}
         context.kvb_beta_correction = False
