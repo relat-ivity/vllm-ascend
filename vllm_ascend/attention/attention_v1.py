@@ -147,9 +147,11 @@ class _KVBFASelection:
     indices: torch.Tensor | None = None
     copy_done: "torch.npu.Event | None" = None
 
-    def finish(self) -> dict[int, list[bool]]:
+    def finish(self, profile=None) -> dict[int, list[bool]]:
         if self.copy_done is not None:
             self.copy_done.synchronize()
+            if profile:
+                profile.mark("fa_mask_wait")
         if self.indices is not None:
             selections = iter(self.indices.tolist())
             for mask, active, keep in self.updates:
@@ -233,8 +235,13 @@ def _next_kvb_fa_masks(impl, layer_name, query, key, value, metadata):
     # Candidate admission and ordering are shared by all TP ranks. Reduce the
     # sharded scores only for requests that need to select a smaller subset.
     all_scores = scores[0] if len(scores) == 1 else torch.cat(scores)
+    profile = getattr(context, "kvb_profile", None)
+    if profile:
+        profile.mark("fa_score")
     if get_tensor_model_parallel_world_size() > 1:
         all_scores = tensor_model_parallel_all_reduce(all_scores)
+        if profile:
+            profile.mark("fa_tp_reduce")
     request_scores = all_scores.split([len(active) for _, active, _ in updates])
     # The input order is ascending absolute position for ties.
     selected = [
@@ -1378,9 +1385,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
             profile.fia_calls += len(batch_cuts) - 1
             profile.fia_rows += len(rows)
         row_indices = _kvb_indices(rows, metadata.block_tables.device)
+        if profile:
+            profile.mark("fa_plan_gather")
         for first_row, last_row in zip(batch_cuts, batch_cuts[1:]):
             first_query, last_query = query_offsets[first_row], query_offsets[last_row]
             block_tables = metadata.block_tables.index_select(0, row_indices[first_row:last_row]).contiguous()
+            if profile:
+                profile.mark("fa_block_tables")
             # sparse_mode=3 right-aligns each query segment with KV [0,last).
             # Thus query [first,last) preserves its original causal token positions.
             result, _ = torch_npu.npu_fused_infer_attention_score(
@@ -1398,11 +1409,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 scale=self.scale,
                 sparse_mode=3,
             )
+            if profile:
+                profile.mark("fa_fia")
             output.index_copy_(
                 0,
                 destination_indices[first_query:last_query],
                 result.view(last_query - first_query, *output.shape[1:]),
             )
+            if profile:
+                profile.mark("fa_output_scatter")
         return output
 
     def forward_impl(
@@ -1503,10 +1518,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
             )
             output[:num_tokens] = attn_output[:num_tokens]
         if profile:
-            profile.mark("fa_kvb" if plan is not None else "fa_dense")
+            profile.mark("fa_kvb_finish" if plan is not None else "fa_dense")
         _record_kvb_fa_execution(layer.layer_name, plan)
         if selection is not None:
-            get_forward_context().kvb_selective["masks"] = selection.finish()
+            if profile:
+                profile.mark("fa_stats")
+            get_forward_context().kvb_selective["masks"] = selection.finish(profile)
+            if profile:
+                profile.mark("fa_mask_build")
         return output
 
 

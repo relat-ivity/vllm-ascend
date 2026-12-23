@@ -71,11 +71,16 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         *,
         kvb_active_rows: torch.Tensor | None = None,
     ):
+        profile = getattr(get_forward_context(), "kvb_profile", None)
         num_tokens = hidden_states.shape[0]
         if kvb_active_rows is not None:
             hidden_states = hidden_states.index_select(0, kvb_active_rows)
             positions = positions.index_select(-1, kvb_active_rows)
+            if profile:
+                profile.mark("fa_gather")
         qkv, _ = self.qkv_proj(hidden_states)
+        if profile:
+            profile.mark("fa_in_proj")
         if "qwen3_5" in self.config.model_type:
             cos_sin = self.rotary_emb.cos_sin_cache[positions]
             if cos_sin.device != qkv.device:
@@ -113,24 +118,36 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
 
             q, k = self.rotary_emb(positions, q, k)
 
+        if profile:
+            profile.mark("fa_norm_rope")
         if kvb_active_rows is not None:
             # Paged KV slots and causal positions refer to the full runner batch.
             q = _scatter_token_rows(q, kvb_active_rows, num_tokens)
             k = _scatter_token_rows(k, kvb_active_rows, num_tokens)
             v = _scatter_token_rows(v, kvb_active_rows, num_tokens)
+            if profile:
+                profile.mark("fa_scatter")
         attn_output = self.attn(q, k, v)
+        if profile:
+            profile.mark("fa_return")
         if kvb_active_rows is not None:
             attn_output = attn_output.index_select(0, kvb_active_rows)
+            if profile:
+                profile.mark("fa_gather")
 
         if self.attn_output_gate:
             gate = torch.sigmoid(gate)
             attn_output = attn_output * gate
 
         projected, _ = self.o_proj(attn_output)
+        if profile:
+            profile.mark("fa_gate_out_proj")
         if kvb_active_rows is None:
             output.copy_(projected)
         else:
             output.zero_().index_copy_(0, kvb_active_rows, projected)
+        if profile:
+            profile.mark("fa_scatter")
 
 
 class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
@@ -142,7 +159,12 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         **kwargs: object,
     ):
         # FA may publish a new mask for the next layer during this forward.
+        profile = getattr(get_forward_context(), "kvb_profile", None)
+        if profile:
+            profile.mark()
         active_rows = _kvb_active_rows(hidden_states.device)
+        if profile:
+            profile.mark("active_rows")
         num_tokens = hidden_states.shape[0]
         if residual is None:
             residual = hidden_states
@@ -160,11 +182,15 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         else:
             self_attention_output = torch.empty_like(hidden_states)
 
+        if profile:
+            profile.mark("input_norm")
         if self.layer_type == "linear_attention":
             self.linear_attn(
                 hidden_states=hidden_states,
                 output=self_attention_output,
             )
+            if profile:
+                profile.mark("gdn_return")
         elif self.layer_type == "full_attention":
             attention_kwargs = {}
             if active_rows is not None:
@@ -181,6 +207,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         if active_rows is not None:
             hidden_states = hidden_states.index_select(0, active_rows)
             residual = residual.index_select(0, active_rows)
+            if profile:
+                profile.mark("residual_gather")
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
@@ -190,7 +218,11 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        if profile:
+            profile.mark("post_norm")
         hidden_states = self.mlp(hidden_states)
+        if profile:
+            profile.mark("mlp")
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
@@ -204,6 +236,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         if active_rows is not None:
             hidden_states = _scatter_token_rows(hidden_states, active_rows, num_tokens)
             residual = _scatter_token_rows(residual, active_rows, num_tokens)
+            if profile:
+                profile.mark("residual_scatter")
         return hidden_states, residual
 
 
