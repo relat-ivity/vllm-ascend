@@ -1297,17 +1297,51 @@ def _kvb_conv4_kernel(
         tl.store(Tail + (row - count) * channels + col, value, mask)
 
 
-def _fused_conv4(layer, hit, raw, previous, indices):
+def _launch_kvb_kernel(kernel, grid, disabled, name, *args):
+    """Only a pre-launch compiler UB overflow is safe to retry on the reference path."""
+    if disabled is not None and name in disabled:
+        return False
+    try:
+        kernel[grid](*args)
+    except Exception as exc:
+        # Ascend's MLIRCompilationError is not exported by all Triton builds.
+        if disabled is None or type(exc).__name__ != "MLIRCompilationError" or "ub overflow" not in str(exc).lower():
+            raise
+        disabled.add(name)
+        logger.warning("KVB GDN %s compilation hit UB overflow, using reference path on this worker", name)
+        return False
+    return True
+
+
+def _convolve_windows(layer, windows):
+    weights = layer.conv1d.weight[:, 0, :].T.float()
+    convolved = (windows.float() * weights).sum(dim=2)
+    if layer.conv1d.bias is not None:
+        convolved.add_(layer.conv1d.bias.float())
+    if layer.activation:
+        convolved = torch.nn.functional.silu(convolved)
+    return convolved
+
+
+def _fused_conv4(layer, hit, raw, previous, indices, disabled=None):
     count, channels = raw.shape
     history = hit["history"]
     weight, bias = layer.conv1d.weight, layer.conv1d.bias
     out = raw.new_empty((2, count, channels))
     tail = previous.new_empty((3, channels))
-    _kvb_conv4_kernel[(count + 3, triton.cdiv(channels, 1024))](
+    # Four unrolled taps and both FP32 accumulators exceeded the 192 KiB
+    # per-core UB at 1024 channels. Tile only channels, never token positions.
+    block = 256
+    if not _launch_kvb_kernel(
+        _kvb_conv4_kernel, (count + 3, triton.cdiv(channels, block)), disabled, "conv4",
         history, raw, previous, _conv4_map(hit, indices), weight, bias if bias is not None else weight,
         out, tail, count, channels, history.stride(0), raw.stride(0), *previous.stride(),
-        weight.stride(0), weight.stride(2), bias is not None, bool(layer.activation), 1024,
-    )
+        weight.stride(0), weight.stride(2), bias is not None, bool(layer.activation), block,
+    ):
+        # Earlier hits in this chain may already have convolved outputs.
+        # Keep the same representation and the exact live tail for this hit.
+        windows, tail = sparse_windows(hit, raw, previous, indices)
+        out = _convolve_windows(layer, windows).to(raw.dtype)
     return out, tail
 
 
@@ -1375,7 +1409,7 @@ def _kvb_gate_kernel(
     tl.store(OldAndTail + i, (saved - correction) + gap, row <= count)
 
 
-def sparse_gates(hit, indices, key_dim, raw_g=None):
+def sparse_gates(hit, indices, key_dim, raw_g=None, disabled=None):
     """Return gaps, old gate, beta, core outputs and tail decay.
 
     With raw_g, update fresh gates in place and return the corrected old gate
@@ -1406,14 +1440,19 @@ def sparse_gates(hit, indices, key_dim, raw_g=None):
         count = len(hit["picked"])
         offset = hit["packed_offset"]
         result = g.new_empty((count + 1, heads))
-        _kvb_gate_kernel[(triton.cdiv(result.numel(), 256),)](
+        if _launch_kvb_kernel(
+            _kvb_gate_kernel, (triton.cdiv(result.numel(), 256),), disabled, "gate",
             g.contiguous(), cumulative.contiguous(), selected, correction.contiguous(),
             raw_g[0, offset : offset + count], result, count, g.size(0), heads, 256,
-        )
-        return None, result[:-1], beta, rows[:, heads:], result[-1]
+        ):
+            return None, result[:-1], beta, rows[:, heads:], result[-1]
     old_g = g.index_select(0, selected) - correction
     bounds = torch.cat((cumulative.new_zeros((1, g.shape[1])), cumulative.index_select(0, selected), cumulative[-1:]))
     intervals = bounds[1:] - bounds[:-1]
+    if raw_g is not None:
+        # Only this hit needs the update. Do not add gaps again to earlier hits.
+        raw_g[0, offset : offset + count].add_(intervals[:-1])
+        return None, old_g + intervals[:-1], beta, rows[:, heads:], intervals[-1]
     return intervals[:-1], old_g, beta, rows[:, heads:], intervals[-1]
 
 
@@ -1429,7 +1468,7 @@ def install_jump(hit, old_end, tail):
     hit["log_decay"] = tail.unsqueeze(0)
 
 
-def prepare_sparse_rows(layer, hits, projected, raw_g, indices, run_old, plan=None, profile=None):
+def prepare_sparse_rows(layer, hits, projected, raw_g, indices, run_old, plan=None, profile=None, disabled=None):
     """Batch every old sparse row in a request into one segmented GDN call."""
     sparse = []
     for hit in hits:
@@ -1456,27 +1495,23 @@ def prepare_sparse_rows(layer, hits, projected, raw_g, indices, run_old, plan=No
     key = "convolved" if fused else "windows"
     convolved = sparse[0].pop(key) if len(sparse) == 1 else torch.cat([hit.pop(key) for hit in sparse], dim=1)
     if not fused:
-        weights = layer.conv1d.weight[:, 0, :].T.float()
-        convolved = (convolved.float() * weights).sum(dim=2)
-        if layer.conv1d.bias is not None:
-            convolved.add_(layer.conv1d.bias.float())
-        if layer.activation:
-            convolved = torch.nn.functional.silu(convolved)
+        convolved = _convolve_windows(layer, convolved)
     old, new = convolved.to(projected.dtype).unbind(0)
     projected.index_copy_(0, rows, new)
     if profile:
         profile.mark("gdn_conv_pack" if fused else "gdn_sparse_conv")
-    gates = [sparse_gates(hit, indices, layer.head_k_dim, raw_g if fused else None) for hit in sparse]
+    fuse_gates = disabled is not None and "gate" not in disabled
+    gates = [sparse_gates(hit, indices, layer.head_k_dim, raw_g if fuse_gates else None, disabled) for hit in sparse]
     old_gate, beta, outputs = (
         gates[0][1:4] if len(gates) == 1 else [torch.cat([entry[i] for entry in gates]) for i in range(1, 4)]
     )
-    if not fused:
+    if not fuse_gates:
         gaps = gates[0][0] if len(gates) == 1 else torch.cat([entry[0] for entry in gates])
         raw_g[0].index_copy_(0, rows, raw_g[0].index_select(0, rows) + gaps)
         old_gate = old_gate + gaps
     initial = torch.stack([hit["old_initial"] for hit in sparse])
     if profile:
-        profile.mark("gdn_fused_gates" if fused else "gdn_gates")
+        profile.mark("gdn_fused_gates" if fuse_gates and "gate" not in disabled else "gdn_gates")
     old_outputs, states = run_old(old, old_gate[None], beta[None].contiguous(), initial, lengths)
     if profile:
         profile.mark("gdn_old_output")
@@ -2155,6 +2190,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 for _, _, hit in segments if hit and "history" in hit
             )
         )
+        disabled = context.kvb_selective.setdefault("disabled_kernels", set()) if fuse else None
+        fuse_conv = disabled is not None and "conv4" not in disabled
         row = 0
         for first, last, hit in segments:
             if hit is not None:
@@ -2164,12 +2201,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     preceding = conv_history
                     offset = hit.get("packed_offset", 0)
                     raw = mixed_qkv[offset : offset + picked]
-                    if picked and fuse:
+                    if picked and fuse_conv:
                         if profile:
                             profile.mark("gdn_windows_layout")
-                        hit["convolved"], conv_history = _fused_conv4(self, hit, raw, preceding, indices)
+                        hit["convolved"], conv_history = _fused_conv4(self, hit, raw, preceding, indices, disabled)
                         if profile:
-                            profile.mark("gdn_fused_conv")
+                            profile.mark("gdn_sparse_conv" if "conv4" in disabled else "gdn_fused_conv")
                     else:
                         hit["windows"], conv_history = sparse_windows(hit, raw, preceding, indices)
                 else:
@@ -2226,7 +2263,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             profile.mark("gdn_dense_conv_gate")
         correction = None
         if sparse:
-            correction = prepare_sparse_rows(self, hits, mixed_qkv, raw_g, indices, self._run_old_sparse, plan, profile)
+            correction = prepare_sparse_rows(
+                self, hits, mixed_qkv, raw_g, indices, self._run_old_sparse, plan, profile, disabled,
+            )
             if profile:
                 profile.mark("gdn_jump")
         q, k, v = self.rearrange_mixed_qkv(mixed_qkv)
