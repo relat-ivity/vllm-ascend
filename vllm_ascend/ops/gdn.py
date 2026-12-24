@@ -951,6 +951,15 @@ def prepare_end_prefix_checkpoint(layer, mixed_qkv, metadata, context, caches):
     return metadata
 
 
+def kvb_recompute_tile_layout(context, tiles, device):
+    """Pack multiple (position, slot) pairs per tile, e.g. cuts at 96 and 128."""
+    width = max(map(len, tiles))
+    entries = [
+        value for tile in tiles for point in tile + [(-1, -1)] * (width - len(tile)) for value in point
+    ]
+    return end_prefix_positions(context, entries, device).view(-1, 2 * width)
+
+
 def prepare_recompute_checkpoints(layer, metadata, context, state, mixed_qkv=None, conv=None):
     targets = getattr(context, "kvb_recompute_targets", {})
     if not targets or not getattr(metadata, "is_all_mode", False) or not metadata.num_prefills:
@@ -966,7 +975,7 @@ def prepare_recompute_checkpoints(layer, metadata, context, state, mixed_qkv=Non
         starts = inputs["query_start_loc"]
         # Decode rows still occupy flattened tiles in the mixed-batch chunk kernel.
         decode_tiles = sum(triton.cdiv(starts[i + 1] - starts[i], 64) for i in range(metadata.num_decodes))
-        tiles.extend([(-1, -1)] * decode_tiles)
+        tiles.extend([] for _ in range(decode_tiles))
         rows = (
             (i, rid, inputs["positions"][i], starts[i + 1] - starts[i], starts[i])
             for i, rid in enumerate(inputs["request_ids"])
@@ -974,7 +983,7 @@ def prepare_recompute_checkpoints(layer, metadata, context, state, mixed_qkv=Non
         )
     for row, rid, start, length, begin in rows:
         first_tile = len(tiles)
-        tiles.extend([(-1, -1)] * triton.cdiv(length, 64))
+        tiles.extend([] for _ in range(triton.cdiv(length, 64)))
         for cut in targets.get(rid, ()):
             if start < cut <= start + length:
                 position = cut - start
@@ -990,7 +999,7 @@ def prepare_recompute_checkpoints(layer, metadata, context, state, mixed_qkv=Non
                             source = sources[row] if initialized[row] else -1
                         initial = conv[source] if source >= 0 else torch.zeros_like(conv[0])
                     histories[rid, cut] = end_prefix_conv_snapshot(mixed_qkv[begin:], initial, position)
-                tiles[first_tile + (position - 1) // 64] = position, len(captures)
+                tiles[first_tile + (position - 1) // 64].append((position, len(captures)))
                 captures.append((rid, cut))
     if not captures:
         return metadata
@@ -1006,7 +1015,7 @@ def prepare_recompute_checkpoints(layer, metadata, context, state, mixed_qkv=Non
             snapshot if history is None else (snapshot, history)
         )
     metadata = copy(metadata)
-    layout = end_prefix_positions(context, [value for tile in tiles for value in tile], state.device).view(-1, 2)
+    layout = kvb_recompute_tile_layout(context, tiles, state.device)
     metadata.kvb_recompute_checkpoints = layout, snapshots
     return metadata
 
