@@ -18,6 +18,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
+import numpy as np
 import torch
 import torch_npu
 import vllm.envs as envs_vllm
@@ -89,6 +90,24 @@ def supports_kvb_fa_reuse(impl, metadata):
     )
 
 
+def _kvb_fa_ranges(mask, covered, position, prompt_length):
+    """Convert validated CPU masks to absolute intervals once per forward layout."""
+    if mask.shape != covered.shape or np.any(mask & ~covered):
+        raise ValueError("KVB FA skip interval lacks loaded K/V")
+    if mask[max(0, prompt_length - 1 - position) :].any():
+        raise ValueError("KVB FA cannot skip the final logits token or decode tokens")
+    computed, skipped, merged = [], [], []
+    for bits, hits, misses in ((mask, skipped, computed), (covered, merged, None)):
+        start = 0
+        for stop in [*(np.flatnonzero(bits[1:] != bits[:-1]) + 1).tolist(), len(bits)]:
+            if start < stop:
+                target = hits if bits[start] else misses
+                if target is not None:
+                    target.append((position + start, position + stop))
+            start = stop
+    return computed, skipped, merged
+
+
 def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
     """Merge owned historical K/V into projections; plan queries in original order."""
     context = get_forward_context()
@@ -97,8 +116,7 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
     masks = getattr(context, "kvb_gdn_masks", {})
     if inputs is None:
         return key, value, None
-    has_skip = any(any(mask) for mask in masks.values())
-    if not payload and not has_skip:
+    if not payload and not any(np.any(mask) for mask in masks.values()):
         return key, value, None
     if not supports_kvb_fa_reuse(impl, metadata):
         raise RuntimeError("KVB FA plan reached an unsupported attention path")
@@ -115,13 +133,15 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
         raise ValueError("KVB FA query metadata does not match request ordering")
     key, value = key.clone(), value.clone()
     plan = []
+    # kvb_gdn_inputs is created for one forward and released on context exit.
+    ranges = inputs.setdefault("fa_ranges", {})
     for index, rid in enumerate(inputs["request_ids"]):
         begin, end = starts[index : index + 2]
         position = inputs["positions"][index]
         count = end - begin
         if metadata.seq_lens_list[index] != position + count:
             raise ValueError("KVB FA KV length does not match absolute query positions")
-        covered = [False] * count
+        covered = np.zeros(count, dtype=np.bool_)
         for span in payload.get(rid, ()):
             first = max(position, span["start"])
             last = min(position + count, span["start"] + span["key"].shape[0])
@@ -135,25 +155,13 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
                 raise ValueError("KVB historical K/V shape does not match projections")
             key[target : target + last - first].copy_(k)
             value[target : target + last - first].copy_(v)
-            covered[first - position : last - position] = [True] * (last - first)
-        mask = list(masks.get(index, [False] * count))
-        if len(mask) != count or any(hit and not loaded for hit, loaded in zip(mask, covered)):
-            raise ValueError("KVB FA skip interval lacks loaded K/V")
+            covered[first - position : last - position] = True
+        mask = np.asarray(masks[index], dtype=np.bool_) if index in masks else np.zeros_like(covered)
         prompt_length = inputs["prompt_lengths"][index]
-        if any(hit and position + offset >= prompt_length - 1 for offset, hit in enumerate(mask)):
-            raise ValueError("KVB FA cannot skip the final logits token or decode tokens")
-        computed, skipped, merged = [], [], []
-        for bits, hits, misses in ((mask, skipped, computed), (covered, merged, None)):
-            cursor = 0
-            while cursor < count:
-                stop = cursor + 1
-                while stop < count and bool(bits[stop]) == bool(bits[cursor]):
-                    stop += 1
-                if bits[cursor]:
-                    hits.append((position + cursor, position + stop))
-                elif misses is not None:
-                    misses.append((position + cursor, position + stop))
-                cursor = stop
+        layout = (position, prompt_length, mask.shape, mask.tobytes(), covered.tobytes())
+        if layout not in ranges:
+            ranges[layout] = _kvb_fa_ranges(mask, covered, position, prompt_length)
+        computed, skipped, merged = ranges[layout]
         plan.append(
             {
                 "request_id": rid,
@@ -1181,27 +1189,33 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     def _forward_kvb_fa(self, query, metadata, output, plan):
         """Each miss interval is a suffix of its own causal KV prefix."""
-        queries, destinations, rows, query_ends, kv_lengths = [], [], [], [], []
+        spans, rows, query_ends, kv_lengths = [], [], [], []
         total = 0
         for request in plan:
             for first, last in request["computed"]:
                 begin = request["begin"] + first - request["position"]
-                queries.append(query[begin : begin + last - first])
-                destinations.append(torch.arange(begin, begin + last - first, device=query.device))
+                spans.append((begin, begin + last - first))
                 rows.append(request["index"])
                 total += last - first
                 query_ends.append(total)
                 kv_lengths.append(last)
         output.zero_()
-        if not queries:
+        if not spans:
             return output
         num_blocks, block_size, _, _ = self.key_cache.shape
-        row_indices = torch.tensor(rows, device=metadata.block_tables.device, dtype=torch.long)
+        # Only the indices are shared. Block tables and Q/K/V are layer-specific.
+        indices = get_forward_context().kvb_gdn_inputs.setdefault("fa_indices", {})
+        layout = (query.device, metadata.block_tables.device, tuple(spans), tuple(rows))
+        if layout not in indices:
+            destinations = torch.cat([torch.arange(a, b, device=query.device) for a, b in spans])
+            row_indices = torch.tensor(rows, device=metadata.block_tables.device, dtype=torch.long)
+            indices[layout] = destinations, row_indices
+        destinations, row_indices = indices[layout]
         block_tables = metadata.block_tables.index_select(0, row_indices).contiguous()
         # sparse_mode=3 right-aligns each query segment with KV [0,last).
         # Thus query [first,last) preserves its original causal token positions.
         result, _ = torch_npu.npu_fused_infer_attention_score(
-            query=torch.cat(queries, dim=0).contiguous(),
+            query=query.index_select(0, destinations).contiguous(),
             key=self.key_cache.view(num_blocks, block_size, -1),
             value=self.value_cache.view(num_blocks, block_size, -1),
             atten_mask=metadata.attn_mask,
@@ -1215,7 +1229,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             scale=self.scale,
             sparse_mode=3,
         )
-        output.index_copy_(0, torch.cat(destinations), result.view(total, *output.shape[1:]))
+        output.index_copy_(0, destinations, result.view(total, *output.shape[1:]))
         return output
 
     def forward_impl(
