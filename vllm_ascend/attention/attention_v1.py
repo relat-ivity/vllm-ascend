@@ -113,6 +113,9 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
         or metadata.block_tables.shape[0] < len(inputs["request_ids"])
     ):
         raise ValueError("KVB FA query metadata does not match request ordering")
+    timing = getattr(context, "kvb_stage_timing", None)
+    if timing is not None:
+        timing.begin("fa_pack")
     key, value = key.clone(), value.clone()
     plan = []
     for index, rid in enumerate(inputs["request_ids"]):
@@ -166,6 +169,8 @@ def _prepare_kvb_fa_inputs(impl, layer_name, query, key, value, metadata):
                 "merged": merged,
             }
         )
+    if timing is not None:
+        timing.switch()
     return key, value, plan
 
 
@@ -1181,6 +1186,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     def _forward_kvb_fa(self, query, metadata, output, plan):
         """Each miss interval is a suffix of its own causal KV prefix."""
+        timing = getattr(get_forward_context(), "kvb_stage_timing", None)
+        if timing is not None:
+            timing.begin("fa_pack")
         queries, destinations, rows, query_ends, kv_lengths = [], [], [], [], []
         total = 0
         for request in plan:
@@ -1194,14 +1202,19 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 kv_lengths.append(last)
         output.zero_()
         if not queries:
+            if timing is not None:
+                timing.switch()
             return output
         num_blocks, block_size, _, _ = self.key_cache.shape
         row_indices = torch.tensor(rows, device=metadata.block_tables.device, dtype=torch.long)
         block_tables = metadata.block_tables.index_select(0, row_indices).contiguous()
         # sparse_mode=3 right-aligns each query segment with KV [0,last).
         # Thus query [first,last) preserves its original causal token positions.
+        packed_query = torch.cat(queries, dim=0).contiguous()
+        if timing is not None:
+            timing.switch()
         result, _ = torch_npu.npu_fused_infer_attention_score(
-            query=torch.cat(queries, dim=0).contiguous(),
+            query=packed_query,
             key=self.key_cache.view(num_blocks, block_size, -1),
             value=self.value_cache.view(num_blocks, block_size, -1),
             atten_mask=metadata.attn_mask,
@@ -1215,7 +1228,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
             scale=self.scale,
             sparse_mode=3,
         )
+        if timing is not None:
+            timing.begin("fa_pack")
         output.index_copy_(0, torch.cat(destinations), result.view(total, *output.shape[1:]))
+        if timing is not None:
+            timing.switch()
         return output
 
     def forward_impl(

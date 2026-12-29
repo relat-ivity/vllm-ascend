@@ -1035,11 +1035,15 @@ def run_segmented_gdn(layer, hidden_states, output, context, dense_forward, pack
     conv, state, g = layer.kv_cache
     tables, sources, has_initial = get_kvb_gdn_host_metadata(context, base)
     output.zero_()
+    timer = getattr(context, "kvb_stage_timing", None)
     try:
         for index, request_id in enumerate(inputs["request_ids"]):
             token_start, token_end = inputs["query_start_loc"][index : index + 2]
             position = inputs["positions"][index]
             is_prefill = position < inputs["prompt_lengths"][index]
+            timing = timer if is_prefill else None
+            if timing is not None:
+                timing.begin("gdn_pack", request_id)
             source = sources[index] if has_initial[index] else -1
             hits = layer_hits.get(request_id, ())
             composed = []
@@ -1082,8 +1086,14 @@ def run_segmented_gdn(layer, hidden_states, output, context, dense_forward, pack
                 context.attn_metadata = {layer.prefix: meta}
                 meta.kvb_end_prefix_range = (request_id, first, last - first)
                 begin = token_start + first - position
+                if timing is not None:
+                    timing.switch("gdn_core")
                 dense_forward(hidden_states[begin : begin + last - first], output[begin : begin + last - first])
+                if timing is not None:
+                    timing.switch("gdn_pack")
                 source = destination
+            if timing is not None:
+                timing.switch()
             _log_kvb_gdn_execution(
                 layer, request_id, composed, context=context,
             )
@@ -1142,6 +1152,7 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
     cache_write_limits = getattr(context, "kvb_gdn_cache_write_limits", {})
     end_prefix_targets = getattr(context, "kvb_end_prefix_targets", {})
     resumed = getattr(context, "kvb_end_prefix_resumed", ())
+    timer = getattr(context, "kvb_stage_timing", None)
 
     def capture(rid, end, recurrent_state, conv_state):
         if end == end_prefix_targets.get(rid):
@@ -1163,6 +1174,9 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
             if begin == end:
                 continue
             is_prefill = start < inputs["prompt_lengths"][index]
+            timing = timer if is_prefill else None
+            if timing is not None:
+                timing.begin("gdn_pack", rid)
             source = sources[index] if initialized[index] else -1
             table = tables[index]
             hits = layer_hits.get(rid, ())
@@ -1211,9 +1225,13 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 })
                 checkpoint_indices = {position: i for i, position in enumerate(capture_positions)}
                 initial = None if cross_step_state is None else cross_step_state["layers"][layer.prefix]
+                if timing is not None:
+                    timing.switch("gdn_core")
                 final_state, final_conv, snapshots, sidecar_g = packed_forward(
                     packed, packed_output, kvb_chain=(segments, source, initial, checkpoint_indices, bool(publish)),
                 )
+                if timing is not None:
+                    timing.switch("gdn_pack")
                 cursor = 0
                 for first, last in computed:
                     length = last - first
@@ -1245,6 +1263,8 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 if cross_step_state is not None and (working_end == step_end or next_step is not None or publish):
                     cross_step_state["consumed_layer_names"].add(layer.prefix)
                 composed = [(a, min(b, step_end)) for a, b, hit in segments if hit is not None]
+                if timing is not None:
+                    timing.switch()
                 _log_kvb_gdn_execution(layer, rid, composed, carried, context=context)
                 continue
             packed_blocker = None
@@ -1287,14 +1307,20 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                             if end_prefix == hit["destination_start"] + hit["length"]:
                                 checkpoint = (rid, "reuse", hit_index)
                                 break
+                if timing is not None:
+                    timing.switch("gdn_core")
                 final_state, final_conv = packed_forward(
                     packed, packed_output, kvb_pair=(lengths, source, packed_hits),
                     **({"kvb_checkpoint": checkpoint} if checkpoint is not None else {}),
                 )
+                if timing is not None:
+                    timing.switch("gdn_pack")
                 output[begin:left_end].copy_(packed_output[:lengths[0]])
                 output[right_begin:end].copy_(packed_output[lengths[0]:])
                 write_checkpoint(table[(step_end - 1) // block_size], final_state, final_conv)
                 capture(rid, step_end, final_state, final_conv)
+                if timing is not None:
+                    timing.switch()
                 _log_kvb_gdn_execution(layer, rid, [(hit_start, hit_end)], context=context)
                 continue
             conv_work = torch.empty_like(conv[:1])
@@ -1392,7 +1418,11 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                 context.attn_metadata = {layer.prefix: meta}
                 meta.kvb_end_prefix_range = (rid, first, last - first)
                 token = begin + first - start
+                if timing is not None:
+                    timing.switch("gdn_core")
                 dense_forward(hidden_states[token : token + last - first], output[token : token + last - first])
+                if timing is not None:
+                    timing.switch("gdn_pack")
                 has_initial = True
                 capture(rid, last, state_work[0], conv_work[0])
                 if publish and destination not in protected_state_slot_ids:
@@ -1408,6 +1438,8 @@ def _run_gdn_with_block_offset_reuse(layer, hidden_states, output, context, dens
                     saved_continuation = True
             if cross_step_state is not None and saved_continuation:
                 cross_step_state["consumed_layer_names"].add(layer.prefix)
+            if timing is not None:
+                timing.switch()
             _log_kvb_gdn_execution(layer, rid, composed, carried, context=context)
     finally:
         context.attn_metadata = original
@@ -1508,7 +1540,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Save eligible requests after their computed checkpoints are ready.
             maybe_save_kv_layer_to_connector("", [])
             return
+        timing = getattr(context, "kvb_stage_timing", None)
+        if timing is not None:
+            timing.begin("gdn_core")
         self._forward_dense(hidden_states, output)
+        if timing is not None:
+            timing.switch()
         inputs = getattr(context, "kvb_gdn_inputs", None)
         if inputs is not None:
             for index, request_id in enumerate(inputs["request_ids"]):
@@ -1593,6 +1630,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def _forward_kvb_chain(self, mixed_qkv, b, a, segments, source, initial, checkpoints, save_g):
         context = get_forward_context()
+        timing = getattr(context, "kvb_stage_timing", None)
+        if timing is not None:
+            timing.switch("gdn_pack")
         conv, state, _ = self.kv_cache
         counts, layout, jump_outputs, capture_layout, width = build_kvb_chain_layout(segments, checkpoints)
         if initial is not None:
@@ -1625,6 +1665,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             has_conv_history = True
             row += 1
         conv_work = torch.stack(conv_inputs)
+        if timing is not None:
+            timing.switch("gdn_core")
         weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
         mixed_qkv = torch.ops._C_ascend.npu_causal_conv1d_custom(
             mixed_qkv, weights.transpose(0, 1), conv_state=conv_work, bias_opt=self.conv1d.bias,
@@ -1637,6 +1679,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         q, k, v = chunk_l2norm_fwd(q.contiguous()), chunk_l2norm_fwd(k.contiguous()), v.contiguous()
         meta = get_kvb_gdn_segment_chunk_meta(context, lengths, v.shape[-2], v.device)
         g, _, w, u = prepare_chunk_gdn_wy(k, v, raw_g, beta, meta.cu_seqlens, meta)
+        if timing is not None:
+            timing.switch("gdn_pack")
         tile_layout = end_prefix_positions(context, layout, state.device)
         clean = torch.cat([hit["states"][-1:] for hit in hits]) if hits else state[:0]
         decay = torch.cat([hit["log_decay"][-1:] for hit in hits]).exp() if hits else state.new_empty((0, state.shape[1]))
@@ -1648,6 +1692,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         jump_captures = None
         if any(index >= 0 for index in jump_outputs):
             jump_captures = end_prefix_positions(context, jump_outputs, state.device)
+        if timing is not None:
+            timing.switch("gdn_core")
         h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
             k, w, u, g, initial_state=recurrent, output_final_state=True, state_dtype=state.dtype,
             cu_seqlens=meta.cu_seqlens, chunk_indices=meta.chunk_indices_chunk64,
@@ -1670,6 +1716,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _forward_kvb_pair(self, mixed_qkv, b, a, lengths, source, hits, *, checkpoint=None):
         """Batch two private misses around a contiguous run of hits."""
         context = get_forward_context()
+        timing = getattr(context, "kvb_stage_timing", None)
+        if timing is not None:
+            timing.switch("gdn_pack")
         conv, state, _ = self.kv_cache
         left, right = lengths
         conv_work = conv.new_empty((2, *conv.shape[1:]))
@@ -1694,6 +1743,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 "checkpoint_positions": end_prefix_positions(context, [checkpoint[2]], state.device),
                 "checkpoint_states": checkpoint_state,
             }
+        if timing is not None:
+            timing.switch("gdn_core")
         weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
         mixed_qkv = torch.ops._C_ascend.npu_causal_conv1d_custom(
             mixed_qkv, weights.transpose(0, 1),
@@ -1724,6 +1775,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_state.copy_(boundary)
         # Worker metadata describes each hit block separately. Preserve the
         # same composition order and state dtype as the segmented fallback.
+        if timing is not None:
+            timing.switch("gdn_pack")
         initial = boundary
         for hit_index, hit in enumerate(hits):
             initial = compose_reused_gdn_states(hit["states"][-1:], hit["log_decay"][-1:], initial[0]).to(state.dtype)
@@ -1731,6 +1784,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_state.copy_(initial)
         if checkpoint is not None and checkpoint[1] == 1 and checkpoint[2] == 0:
             checkpoint_state.copy_(initial)
+        if timing is not None:
+            timing.switch("gdn_core")
         _, _, final_state = chunk_gated_delta_rule_fwd_h(
             k[:, left:], w[:, left:], u[:, left:], g[:, left:],
             initial_state=initial, output_final_state=True, state_dtype=state.dtype,
