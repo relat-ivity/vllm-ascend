@@ -21,6 +21,7 @@ from contextlib import contextmanager
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5DecoderLayer,
     Qwen3_5ForConditionalGeneration,
@@ -32,7 +33,15 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(self, positions: torch.Tensor, output: torch.Tensor, hidden_states: torch.Tensor):
+        timing = getattr(get_forward_context(), "kvb_stage_timing", None)
+        if timing is not None:
+            timing.begin("fa_proj")
+        op = getattr(timing, "op", None)
+        if op is not None:
+            op("fa_qkv")
         qkv, _ = self.qkv_proj(hidden_states)
+        if op is not None:
+            op("fa_norm_rope")
         if "qwen3_5" in self.config.model_type:
             cos_sin = self.rotary_emb.cos_sin_cache[positions]
             if cos_sin.device != qkv.device:
@@ -70,13 +79,24 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
 
             q, k = self.rotary_emb(positions, q, k)
 
+        # The attention backend times packing and attention separately.
+        if timing is not None:
+            timing.switch()
         attn_output = self.attn(q, k, v)
+        if timing is not None:
+            timing.begin("fa_proj")
 
         if self.attn_output_gate:
+            if op is not None:
+                op("fa_gate")
             gate = torch.sigmoid(gate)
             attn_output = attn_output * gate
 
+        if op is not None:
+            op("fa_out_proj")
         output[:], _ = self.o_proj(attn_output)
+        if timing is not None:
+            timing.switch()
 
 
 class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):

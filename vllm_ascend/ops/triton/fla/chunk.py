@@ -28,11 +28,13 @@ from .utils import input_guard, prepare_final_chunk_indices
 from .wy_fast import recompute_w_u_fwd
 
 
-def prepare_chunk_gdn_wy(k, v, g, beta, cu_seqlens, prebuilt_meta):
+def prepare_chunk_gdn_wy(k, v, g, beta, cu_seqlens, prebuilt_meta, *, op=None):
     chunk_size = 64
     block_indices_cumsum = None if prebuilt_meta is None else prebuilt_meta.block_indices_cumsum
     chunk_indices_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_indices_chunk64
     chunk_indices_large_block = None if prebuilt_meta is None else prebuilt_meta.chunk_indices_large_block
+    if op is not None:
+        op("gdn_cumsum")
     g = chunk_local_cumsum(
         g,
         chunk_size=chunk_size,
@@ -40,6 +42,8 @@ def prepare_chunk_gdn_wy(k, v, g, beta, cu_seqlens, prebuilt_meta):
         block_indices=block_indices_cumsum,
     )
     # obtain WY representation. u is actually the new v.
+    if op is not None:
+        op("gdn_kkt")
     A = chunk_scaled_dot_kkt_fwd(
         k=k,
         beta=beta,
@@ -48,6 +52,8 @@ def prepare_chunk_gdn_wy(k, v, g, beta, cu_seqlens, prebuilt_meta):
         chunk_indices=chunk_indices_chunk64,
         output_dtype=torch.float32,
     )
+    if op is not None:
+        op("gdn_tril")
     A = solve_tril(
         A=A,
         cu_seqlens=cu_seqlens,
@@ -55,6 +61,8 @@ def prepare_chunk_gdn_wy(k, v, g, beta, cu_seqlens, prebuilt_meta):
         chunk_indices_bt=chunk_indices_chunk64,
         output_dtype=k.dtype,
     )
+    if op is not None:
+        op("gdn_wu")
     w, u = recompute_w_u_fwd(
         k=k,
         v=v,
@@ -81,7 +89,9 @@ def chunk_gated_delta_rule_fwd(
     return_intermediate_states: bool = False,
     state_dtype: torch.dtype | None = None,
 ):
-    attn_metadata = get_forward_context().attn_metadata
+    context = get_forward_context()
+    attn_metadata = context.attn_metadata
+    op = getattr(getattr(context, "kvb_stage_timing", None), "op", None)
     if isinstance(attn_metadata, dict):
         attn_metadata = next(iter(attn_metadata.values()), None)
     num_decodes = 0 if attn_metadata is None else attn_metadata.num_decodes
@@ -90,7 +100,9 @@ def chunk_gated_delta_rule_fwd(
     chunk_offsets_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_offsets_chunk64
     update_chunk_offsets_chunk64 = None if prebuilt_meta is None else prebuilt_meta.update_chunk_offsets_chunk64
     final_chunk_indices_chunk64 = None if prebuilt_meta is None else prebuilt_meta.final_chunk_indices_chunk64
-    g, A, w, u = prepare_chunk_gdn_wy(k, v, g, beta, cu_seqlens, prebuilt_meta)
+    g, A, w, u = prepare_chunk_gdn_wy(k, v, g, beta, cu_seqlens, prebuilt_meta, op=op)
+    if op is not None:
+        op("gdn_state")
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -109,6 +121,8 @@ def chunk_gated_delta_rule_fwd(
         recompute_checkpoints=getattr(prebuilt_meta, "recompute_checkpoints", None),
     )
 
+    if op is not None:
+        op()
     if get_pcp_group().world_size > 1:
         h_update = chunk_gated_delta_rule_fwd_hupdate(
             k=k,
@@ -153,6 +167,8 @@ def chunk_gated_delta_rule_fwd(
             chunk_offsets=chunk_offsets_chunk64,
         )
 
+    if op is not None:
+        op("gdn_output")
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -164,6 +180,8 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets_chunk64,
     )
 
+    if op is not None:
+        op()
     # h: [B, NT, H, K, V] — intermediate chunk states (state BEFORE each chunk)
     intermediate_states = h if return_intermediate_states else None
 
@@ -193,8 +211,13 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         state_dtype: torch.dtype | None = None,
     ):
         if use_qk_l2norm_in_kernel:
+            op = getattr(getattr(get_forward_context(), "kvb_stage_timing", None), "op", None)
+            if op is not None:
+                op("gdn_qk_norm")
             q = l2norm_fwd(q)
             k = l2norm_fwd(k)
+            if op is not None:
+                op()
         g, o, A, final_state, w, h, v_new, intermediate_states = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,

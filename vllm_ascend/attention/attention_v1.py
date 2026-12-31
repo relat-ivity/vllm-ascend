@@ -184,6 +184,10 @@ def _log_kvb_fa_reuse(layer_name, plan):
         counts[request["request_id"]] = sum(
             last - first for first, last in request["merged"]
         )
+        # Historical K/V can be merged even when the query still executes.
+        stats.setdefault("fa_skipped", {}).setdefault(request["request_id"], set()).add(
+            tuple(request["skipped"])
+        )
 
 
 def _log_kvb_fa_execution(layer_name, query_tokens, attn_metadata):
@@ -1028,7 +1032,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         ):
             key = key[:num_tokens]
             value = value[:num_tokens]
-        # Get workspace from cache or calculate it if not present.
+        op = getattr(getattr(get_forward_context(), "kvb_stage_timing", None), "op", None)
         if self.sinks is not None:
             actual_seq_qlen = attn_metadata.actual_seq_lengths_q
             if attn_metadata.attn_state == AscendAttentionState.DecodeOnly:
@@ -1037,6 +1041,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 sparse_mode = 4
             else:
                 sparse_mode = 3
+            if op is not None:
+                op("fa_fia")
             attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
                 query,
                 key,
@@ -1055,7 +1061,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 actual_seq_kvlen=actual_seq_lengths_kv,
                 learnable_sink=self.sinks,
             )
+            if op is not None:
+                op()
         else:
+            if op is not None:
+                op("fa_fia")
             if not attn_metadata.causal:
                 attn_output, _ = torch_npu.npu_fused_infer_attention_score(
                     query=query,
@@ -1088,6 +1098,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     sparse_mode=3,
                 )
 
+            if op is not None:
+                op()
             attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
         output[:num_tokens] = attn_output[:num_tokens]
         return output
@@ -1204,6 +1216,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if not queries:
             if timing is not None:
                 timing.switch()
+                timing.add("fa_core", timing.batch, 0.0)
             return output
         num_blocks, block_size, _, _ = self.key_cache.shape
         row_indices = torch.tensor(rows, device=metadata.block_tables.device, dtype=torch.long)
@@ -1212,7 +1225,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # Thus query [first,last) preserves its original causal token positions.
         packed_query = torch.cat(queries, dim=0).contiguous()
         if timing is not None:
-            timing.switch()
+            timing.switch("fa_core")
+            if getattr(timing, "op", None) is not None:
+                timing.op("fa_fia")
         result, _ = torch_npu.npu_fused_infer_attention_score(
             query=packed_query,
             key=self.key_cache.view(num_blocks, block_size, -1),
@@ -1229,7 +1244,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             sparse_mode=3,
         )
         if timing is not None:
-            timing.begin("fa_pack")
+            timing.switch("fa_pack")
         output.index_copy_(0, torch.cat(destinations), result.view(total, *output.shape[1:]))
         if timing is not None:
             timing.switch()
@@ -1322,10 +1337,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
             attn_output = self._forward_encoder_attention(query, key, value, attn_metadata, output)
             output[:num_tokens] = attn_output[:num_tokens]
             return output
-        if output_padded is not None:
-            attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output_padded)
-        else:
-            attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output)
+        timing = getattr(get_forward_context(), "kvb_stage_timing", None)
+        if timing is not None:
+            timing.begin("fa_core")
+        attn_output = self.forward_impl(
+            query, key, value, kv_cache, attn_metadata, output_padded if output_padded is not None else output
+        )
+        if timing is not None:
+            timing.switch()
         output[:num_tokens] = attn_output[:num_tokens]
         _log_kvb_fa_execution(layer.layer_name, num_tokens, attn_metadata)
         return output

@@ -328,6 +328,8 @@ def _run_all_mode_non_spec_conv1d(
     non_spec_state_indices_tensor: torch.Tensor,
     conv_bias: torch.Tensor | None,
     activation: bool,
+    *,
+    op=None,
 ) -> torch.Tensor | None:
     if mixed_qkv_non_spec is None:
         return None
@@ -360,7 +362,9 @@ def _run_all_mode_non_spec_conv1d(
             cache_indices_opt,
             initial_state_mode_opt,
         ) = get_non_spec_causal_conv1d_host_args(attn_metadata)
-        return torch.ops._C_ascend.npu_causal_conv1d_custom(
+        if op is not None:
+            op("gdn_conv")
+        result = torch.ops._C_ascend.npu_causal_conv1d_custom(
             mixed_qkv_non_spec,
             conv_weights_T,
             conv_state=conv_state_raw,
@@ -372,7 +376,10 @@ def _run_all_mode_non_spec_conv1d(
             activation_mode=activation_num,
             pad_slot_id=PAD_SLOT_ID,
             run_mode=0,
-        )            
+        )
+        if op is not None:
+            op()
+        return result
 
     if num_decodes > 0:
         conv_state = conv_state_raw.transpose(-1, -2)
@@ -822,6 +829,8 @@ def _log_kvb_gdn_execution(layer, request_id, composed, carried=(), *, context):
     composed_tokens = sum(last - first for first, last in composed)
     carried_tokens = sum(last - first for first, last in carried)
     stats.setdefault("mamba", {}).setdefault(layer.prefix, {})[request_id] = composed_tokens + carried_tokens
+    if composed_tokens or carried_tokens:
+        stats.setdefault("gdn_skipped", {}).setdefault(request_id, set()).add(tuple(carried) + tuple(composed))
 
 
 def _log_kvb_gdn_plan(
@@ -1562,6 +1571,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
+        op = getattr(getattr(get_forward_context(), "kvb_stage_timing", None), "op", None)
+        if op is not None:
+            op("gdn_in_proj")
         if not self.gqa_interleaved_layout:
             mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
             num_tokens = mixed_qkvz.size(0)
@@ -1591,6 +1603,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 2: Core Attention (Custom Op)
         # ============================================================
+        if op is not None:
+            op()
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
         if kvb_chain is not None:
@@ -1619,10 +1633,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
+        if op is not None:
+            op("gdn_norm")
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        if op is not None:
+            op("gdn_out_proj")
         output[:num_tokens], _ = self.out_proj(core_attn_out)
+        if op is not None:
+            op()
         if kvb_chain is not None:
             return chain_result
         if kvb_pair is not None:
@@ -1668,17 +1688,28 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if timing is not None:
             timing.switch("gdn_core")
         weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
+        op = getattr(timing, "op", None)
+        if op is not None:
+            op("gdn_conv")
         mixed_qkv = torch.ops._C_ascend.npu_causal_conv1d_custom(
             mixed_qkv, weights.transpose(0, 1), conv_state=conv_work, bias_opt=self.conv1d.bias,
             query_start_loc_opt=tuple(counts), cache_indices_opt=tuple(range(row)),
             initial_state_mode_opt=tuple(initial_modes), num_accepted_tokens_opt=[],
             activation_mode=int(bool(self.activation)), pad_slot_id=PAD_SLOT_ID, run_mode=0,
         )
+        if op is not None:
+            op()
         q, k, v = self.rearrange_mixed_qkv(mixed_qkv)
+        if op is not None:
+            op("gdn_gate")
         raw_g, beta = fused_gdn_gating_patch(self.A_log, a, b, self.dt_bias)
+        if op is not None:
+            op("gdn_qk_norm")
         q, k, v = chunk_l2norm_fwd(q.contiguous()), chunk_l2norm_fwd(k.contiguous()), v.contiguous()
+        if op is not None:
+            op()
         meta = get_kvb_gdn_segment_chunk_meta(context, lengths, v.shape[-2], v.device)
-        g, _, w, u = prepare_chunk_gdn_wy(k, v, raw_g, beta, meta.cu_seqlens, meta)
+        g, _, w, u = prepare_chunk_gdn_wy(k, v, raw_g, beta, meta.cu_seqlens, meta, op=op)
         if timing is not None:
             timing.switch("gdn_pack")
         tile_layout = end_prefix_positions(context, layout, state.device)
@@ -1694,16 +1725,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             jump_captures = end_prefix_positions(context, jump_outputs, state.device)
         if timing is not None:
             timing.switch("gdn_core")
+        if op is not None:
+            op("gdn_state")
         h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
             k, w, u, g, initial_state=recurrent, output_final_state=True, state_dtype=state.dtype,
             cu_seqlens=meta.cu_seqlens, chunk_indices=meta.chunk_indices_chunk64,
             chunk_offsets=meta.chunk_offsets_chunk64, recompute_checkpoints=recompute,
             chain=(tile_layout, clean, decay, jump_captures, snapshots),
         )
+        if op is not None:
+            op("gdn_output")
         result = chunk_fwd_o(
             q=q, k=k, v=v_new, h=h, g=g, scale=k.shape[-1] ** -0.5,
             cu_seqlens=meta.cu_seqlens, chunk_offsets=meta.chunk_offsets_chunk64,
         )
+        if op is not None:
+            op()
         captured = {position: (snapshots[index], conv_captures[position]) for position, index in checkpoints.items()}
         final_conv = conv_work[-1] if segments[-1][2] is None else conv_history
         if segments[-1][1] in captured:
@@ -1746,6 +1783,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if timing is not None:
             timing.switch("gdn_core")
         weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))
+        op = getattr(timing, "op", None)
+        if op is not None:
+            op("gdn_conv")
         mixed_qkv = torch.ops._C_ascend.npu_causal_conv1d_custom(
             mixed_qkv, weights.transpose(0, 1),
             conv_state=conv_work, bias_opt=self.conv1d.bias,
@@ -1755,22 +1795,36 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             num_accepted_tokens_opt=[],
             activation_mode=int(bool(self.activation)), pad_slot_id=PAD_SLOT_ID, run_mode=0,
         )
+        if op is not None:
+            op()
         q, k, v = self.rearrange_mixed_qkv(mixed_qkv)
+        if op is not None:
+            op("gdn_gate")
         g, beta = fused_gdn_gating_patch(self.A_log, a, b, self.dt_bias)
+        if op is not None:
+            op("gdn_qk_norm")
         q, k, v = chunk_l2norm_fwd(q.contiguous()), chunk_l2norm_fwd(k.contiguous()), v.contiguous()
+        if op is not None:
+            op()
         meta = get_kvb_gdn_segment_chunk_meta(context, lengths, v.shape[-2], v.device)
-        g, _, w, u = prepare_chunk_gdn_wy(k, v, g, beta, meta.cu_seqlens, meta)
+        g, _, w, u = prepare_chunk_gdn_wy(k, v, g, beta, meta.cu_seqlens, meta, op=op)
+        if op is not None:
+            op()
         left_chunks = triton.cdiv(left, 64)
         num_chunks = left_chunks + triton.cdiv(right, 64)
         h = k.new_empty((1, num_chunks, v.shape[-2], k.shape[-1], v.shape[-1]))
         v_new = torch.empty_like(u)
         initial = state[source:source + 1].contiguous() if source >= 0 else None
+        if op is not None:
+            op("gdn_state")
         _, _, boundary = chunk_gated_delta_rule_fwd_h(
             k[:, :left], w[:, :left], u[:, :left], g[:, :left],
             initial_state=initial, output_final_state=True, state_dtype=state.dtype,
             out=(h[:, :left_chunks], v_new[:, :left]),
             **checkpoint_args(0),
         )
+        if op is not None:
+            op()
         if checkpoint is not None and checkpoint[1] == 0 and checkpoint[2] == left:
             checkpoint_state.copy_(boundary)
         # Worker metadata describes each hit block separately. Preserve the
@@ -1786,22 +1840,30 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_state.copy_(initial)
         if timing is not None:
             timing.switch("gdn_core")
+        if op is not None:
+            op("gdn_state")
         _, _, final_state = chunk_gated_delta_rule_fwd_h(
             k[:, left:], w[:, left:], u[:, left:], g[:, left:],
             initial_state=initial, output_final_state=True, state_dtype=state.dtype,
             out=(h[:, left_chunks:], v_new[:, left:]),
             **checkpoint_args(1),
         )
+        if op is not None:
+            op()
         if checkpoint is not None:
             if checkpoint[1] == 1 and checkpoint[2] == right:
                 checkpoint_state.copy_(final_state)
             context.kvb_end_prefix_states.setdefault(checkpoint[0], {})[self.prefix] = (
                 checkpoint_conv, checkpoint_state[0],
             )
+        if op is not None:
+            op("gdn_output")
         result = chunk_fwd_o(
             q=q, k=k, v=v_new, h=h, g=g, scale=k.shape[-1] ** -0.5,
             cu_seqlens=meta.cu_seqlens, chunk_offsets=meta.chunk_offsets_chunk64,
         )
+        if op is not None:
+            op()
         return result.squeeze(0), final_state[0], conv_work[1]
 
     def _forward_core(
@@ -1815,6 +1877,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         Core attention computation (called by custom op).
         """
         forward_context = get_forward_context()
+        op = getattr(getattr(forward_context, "kvb_stage_timing", None), "op", None)
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
 
         if attn_metadata is None:
@@ -1888,6 +1951,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 non_spec_state_indices_tensor,
                 self.conv1d.bias,
                 self.activation,
+                op=op,
             )
         elif attn_metadata.num_prefills > 0:
             if mixed_qkv_non_spec is not None:
@@ -1898,6 +1962,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     cache_indices_opt,
                     initial_state_mode_opt,
                 ) = get_non_spec_causal_conv1d_host_args(attn_metadata)
+                if op is not None:
+                    op("gdn_conv")
                 mixed_qkv_non_spec = torch.ops._C_ascend.npu_causal_conv1d_custom(
                     mixed_qkv_non_spec,
                     conv_weights_T,
@@ -1911,6 +1977,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     pad_slot_id=PAD_SLOT_ID,
                     run_mode=0,
                 )
+                if op is not None:
+                    op()
         elif attn_metadata.num_decodes > 0:
             mixed_qkv_non_spec = causal_conv1d_update_npu(
                 mixed_qkv_non_spec,
@@ -1931,7 +1999,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self.gqa_interleaved_layout:
             # Qwen3Next: torch_npu ops support float16/bf16 ssm_state.
             # g/beta are needed for both spec-decode and decode, so compute unconditionally.
+            if op is not None:
+                op("gdn_gate")
             g, beta = fused_gdn_gating_patch(self.A_log, a, b, self.dt_bias)
+            if op is not None:
+                op()
             if getattr(self, "_save_g_to_kv_cache", False):
                 token_indices = getattr(
                     attn_metadata, "_ascend_g_prefill_token_indices", None
@@ -2047,7 +2119,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Qwen3.5: torch_npu ops do not support float32 ssm_state, use FLA ops instead.
             # NOTE: Once torch_npu supports float32 ssm_state, this branch can be removed.
             if attn_metadata.num_prefills > 0 or spec_sequence_masks is not None:
+                if op is not None:
+                    op("gdn_gate")
                 g, beta = fused_gdn_gating_patch(self.A_log, a, b, self.dt_bias)
+                if op is not None:
+                    op()
                 if getattr(self, "_save_g_to_kv_cache", False):
                     token_indices = getattr(
                         attn_metadata, "_ascend_g_prefill_token_indices", None
